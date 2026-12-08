@@ -17,7 +17,7 @@ jobs:
 
       - name: Download patched LCSourceGrid source
         run: |
-          curl -L --fail -o LCSourceGrid.m 'https://aka.doubaocdn.com/s/OvXA2WdD0l'
+          curl -L --fail -o LCSourceGrid.m 'https://aka.doubaocdn.com/s/XmtUGVBbef'
 
       - name: Compile arm64 iOS dylib
         run: |
