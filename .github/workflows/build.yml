@@ -15,6 +15,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Download and apply source update-list patch
+        run: |
+          curl -L --fail -o LCSourceGrid-update-list.patch 'https://aka.doubaocdn.com/s/1rQ3jj9y1Z'
+          patch -p1 --force < LCSourceGrid-update-list.patch
+
       - name: Compile arm64 iOS dylib
         run: |
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
