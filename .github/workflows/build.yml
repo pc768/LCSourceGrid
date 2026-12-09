@@ -16,34 +16,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Apply deferred local scan patch
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('LCSourceGrid.m')
-          s = p.read_text()
-          old_rescan = '''    [[LCSGLocalIPAManager shared] rescanWithCompletion:^{
-        [weakSelf rebuildDisplayedApps];
-    }];
-'''
-          if old_rescan not in s:
-              raise SystemExit('local rescan block not found')
-          s = s.replace(old_rescan, '', 1)
-          old_pill = '''    if (collectionView == _pillCollectionView) {
-        self.selectedPillIndex = indexPath.item;
-        [self rebuildDisplayedApps];
-'''
-          new_pill = '''    if (collectionView == _pillCollectionView) {
-        self.selectedPillIndex = indexPath.item;
-        [self rebuildDisplayedApps];
-        if (indexPath.item == 2) {
-            [self rescanLocalApps];
-        }
-'''
-          if old_pill not in s:
-              raise SystemExit('pill selection block not found')
-          s = s.replace(old_pill, new_pill, 1)
-          p.write_text(s)
-          PY
+        run: git apply defer-local-scan.patch
 
       - name: Compile arm64 iOS dylib
         run: |
