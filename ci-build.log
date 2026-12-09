@@ -1,22 +1,10 @@
-LCSourceGrid.m:938:52: error: 'NSURLBookmarkResolutionWithSecurityScope' is unavailable: not available on iOS
-  938 |                                            options:NSURLBookmarkResolutionWithSecurityScope
-      |                                                    ^
-/Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk/System/Library/Frameworks/Foundation.framework/Headers/NSURL.h:433:5: note: 'NSURLBookmarkResolutionWithSecurityScope' has been explicitly marked unavailable here
-  433 |     NSURLBookmarkResolutionWithSecurityScope API_AVAILABLE(macos(10.7), macCatalyst(13.0)) API_UNAVAILABLE(ios, watchos, tvos) = ( 1 << 10 ), /* use the secure information included at creation time to provide the ability to access the resource in a sandboxed process */
-      |     ^
-LCSourceGrid.m:954:57: error: 'NSURLBookmarkCreationWithSecurityScope' is unavailable: not available on iOS
-  954 |     NSData *bookmarkData = [url bookmarkDataWithOptions:NSURLBookmarkCreationWithSecurityScope
-      |                                                         ^
-/Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk/System/Library/Frameworks/Foundation.framework/Headers/NSURL.h:425:5: note: 'NSURLBookmarkCreationWithSecurityScope' has been explicitly marked unavailable here
-  425 |     NSURLBookmarkCreationWithSecurityScope API_AVAILABLE(macos(10.7), macCatalyst(13.0)) API_UNAVAILABLE(ios, watchos, tvos) = ( 1 << 11 ), /* include information in the bookmark data which allows the same sandboxed process to access the resource after being relaunched */
-      |     ^
-LCSourceGrid.m:2873:16: warning: unused variable 'repoAppCount' [-Wunused-variable]
- 2873 |     NSUInteger repoAppCount = allRepoApps.count;
-      |                ^~~~~~~~~~~~
-LCSourceGrid.m:4286:13: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
- 4286 |         btn.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
+LCSourceGrid.m:1037:81: error: variable is not assignable (missing __block type specifier)
+ 1037 |                                                                     folderError = error;
+      |                                                                     ~~~~~~~~~~~ ^
+LCSourceGrid.m:4337:13: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 4337 |         btn.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
       |             ^
 /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
   162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0), visionos(1.0, 1.0)) UI_APPEARANCE_SELECTOR API_UNAVAILABLE(watchos); // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
       |                                   ^
-2 warnings and 2 errors generated.
+1 warning and 1 error generated.
