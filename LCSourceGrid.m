@@ -2348,10 +2348,12 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     NSMutableArray<LCSGAppItem *> *exportApps = [NSMutableArray array];
     NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
     for (LCSGAppItem *app in baseApps) {
+        if (app.installStatus == LCSGInstallStatusUpToDate) continue;
         BOOL installed = app.installedVersion.length > 0 ||
             (app.bundleIdentifier.length > 0 && installedVersions[app.bundleIdentifier] != nil);
         if (!installed) continue;
-        NSString *key = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
+        NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
+        NSString *key = [NSString stringWithFormat:@"%@|%@", identity, app.version ?: @""];
         if (key.length > 0) {
             if ([seenKeys containsObject:key]) continue;
             [seenKeys addObject:key];
@@ -2360,7 +2362,8 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     }
     for (LCSGAppItem *app in [[LCSGExporter shared] readyAppItemsFromExportedIPAs]) {
         if (app.installedVersion.length == 0) continue;
-        NSString *key = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
+        NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
+        NSString *key = [NSString stringWithFormat:@"%@|%@", identity, app.version ?: @""];
         if (key.length > 0 && ![seenKeys containsObject:key]) {
             [seenKeys addObject:key];
             [exportApps addObject:app];
@@ -2374,6 +2377,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     [self.selectedRows removeAllIndexes];
     self.pendingInstallURLs = [self loadPendingInstallURLs];
     [self updateInstallButtonTitle];
+    [self updateSelectAllButtonTitle];
     [self.tableView reloadData];
 
     if (self.pendingInstallURLs.count > 0) {
@@ -2446,6 +2450,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     } else {
         [self.selectedRows addIndex:indexPath.row];
     }
+    [self updateSelectAllButtonTitle];
     [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
 }
 
@@ -2613,6 +2618,13 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     [self.installAllButton setTitle:installTitle forState:UIControlStateNormal];
 }
 
+- (void)updateSelectAllButtonTitle {
+    NSUInteger selectedCount = self.selectedRows.count;
+    NSUInteger totalCount = self.apps.count;
+    NSString *title = [NSString stringWithFormat:@"全选 %lu/%lu", (unsigned long)selectedCount, (unsigned long)totalCount];
+    [self.selectAllButton setTitle:title forState:UIControlStateNormal];
+}
+
 - (void)tapInstallAll {
     NSArray *readyApps = [[LCSGExporter shared] readyAppsFromApps:self.apps];
     NSArray *fileURLs = [self fileURLsFromReadyApps:readyApps];
@@ -2681,6 +2693,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 - (void)tapSelectAll {
     [self.selectedRows removeAllIndexes];
     [self.selectedRows addIndexesInRange:NSMakeRange(0, self.apps.count)];
+    [self updateSelectAllButtonTitle];
     [self.tableView reloadData];
 }
 
