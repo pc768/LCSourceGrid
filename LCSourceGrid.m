@@ -2406,11 +2406,6 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
             [exportApps addObject:app];
         }
     }
-    if (exportApps.count == 0 && self.initialApps.count > 0) {
-        for (LCSGAppItem *app in self.initialApps) {
-            if (![hiddenIdentities intersectsSet:[self hiddenIdentitiesForApp:app]]) [exportApps addObject:app];
-        }
-    }
     [[LCSGExporter shared] restoreReadyStateForApps:exportApps];
     self.apps = exportApps;
     [self.selectedRows removeAllIndexes];
