@@ -16,6 +16,11 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
+@interface NSUserDefaults (LCSGLiveContainer)
++ (NSString *)lcGuestAppId;
++ (BOOL)isSideStore;
+@end
+
 #pragma mark - Constants & Keys
 
 static NSString *const kLCSGEnabledKey       = @"LCSourceGrid.enabled";
@@ -23,7 +28,46 @@ static NSString *const kLCSGNavModeKey       = @"LCSourceGrid.navMode";      // 
 static NSString *const kLCSGLayoutModeKey    = @"LCSourceGrid.layoutMode";   // 0 = 3-col Grid, 1 = 4-col Grid, 2 = Card List
 static NSString *const kLCSGSortModeKey      = @"LCSourceGrid.sortMode";     // 0 = Default, 1 = Date Desc, 2 = Name A-Z
 static NSString *const kLCSGCustomSourcesKey = @"LCSourceGrid.customSources";
+static NSString *const kLCSGPendingInstallKey = @"LCSourceGrid.pendingInstallURLs";
+
+static NSString *LCSGPendingInstallQueuePath(void) {
+    NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *directory = [documents stringByAppendingPathComponent:@"LCSourceGrid/ExportedIPAs"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+    return [directory stringByAppendingPathComponent:@"pending-install.plist"];
+}
+
+static NSArray<NSString *> *LCSGPendingInstallPaths(void) {
+    NSArray<NSString *> *filePaths = [NSArray arrayWithContentsOfFile:LCSGPendingInstallQueuePath()];
+    if (filePaths) return filePaths;
+    return [[NSUserDefaults standardUserDefaults] arrayForKey:kLCSGPendingInstallKey] ?: @[];
+}
+
+static void LCSGSetPendingInstallPaths(NSArray<NSString *> *paths) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [paths writeToFile:LCSGPendingInstallQueuePath() atomically:YES];
+    if (paths.count == 0) {
+        [defaults removeObjectForKey:kLCSGPendingInstallKey];
+    } else {
+        [defaults setObject:paths forKey:kLCSGPendingInstallKey];
+    }
+    [defaults synchronize];
+}
 static NSString *const kLCSGLogFileName      = @"LCSourceGrid.log";
+static NSString *const kLCSGUpdateSnapshotFileName = @"update-snapshots.json";
+
+typedef NS_ENUM(NSInteger, LCSGAppBadge) {
+    LCSGAppBadgeNone = 0,
+    LCSGAppBadgeUpdated = 1,
+    LCSGAppBadgeNew = 2
+};
+
+typedef NS_ENUM(NSInteger, LCSGInstallStatus) {
+    LCSGInstallStatusNone = 0,
+    LCSGInstallStatusUpToDate = 1,
+    LCSGInstallStatusOutdated = 2,
+    LCSGInstallStatusUnknown = 3
+};
 
 typedef NS_ENUM(NSInteger, LCSGNavMode) {
     LCSGNavModeFlat = 0,      // 方案 A：顶部胶囊切换源，直接看全部 IPA
@@ -92,12 +136,55 @@ static NSString *LCSGFormatByteSize(long long bytes) {
     }
 }
 
+static NSArray<NSNumber *> *LCSGVersionComponents(NSString *version) {
+    if (![version isKindOfClass:[NSString class]] || version.length == 0) return nil;
+    NSString *value = [[version stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    if ([value hasPrefix:@"v"]) value = [value substringFromIndex:1];
+    NSArray<NSString *> *parts = [value componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@".-_"]];
+    NSMutableArray<NSNumber *> *components = [NSMutableArray array];
+    for (NSString *part in parts) {
+        if (part.length == 0) continue;
+        long long number = 0;
+        NSScanner *scanner = [NSScanner scannerWithString:part];
+        if (![scanner scanLongLong:&number] || !scanner.isAtEnd) return nil;
+        [components addObject:@(number)];
+    }
+    return components.count > 0 ? components : nil;
+}
+
+static NSComparisonResult LCSGCompareVersionStrings(NSString *installed, NSString *source) {
+    NSArray<NSNumber *> *installedComponents = LCSGVersionComponents(installed);
+    NSArray<NSNumber *> *sourceComponents = LCSGVersionComponents(source);
+    if (!installedComponents || !sourceComponents) return NSOrderedSame;
+    NSUInteger maxCount = MAX(installedComponents.count, sourceComponents.count);
+    for (NSUInteger i = 0; i < maxCount; i++) {
+        long long installedValue = i < installedComponents.count ? installedComponents[i].longLongValue : 0;
+        long long sourceValue = i < sourceComponents.count ? sourceComponents[i].longLongValue : 0;
+        if (sourceValue > installedValue) return NSOrderedDescending;
+        if (sourceValue < installedValue) return NSOrderedAscending;
+    }
+    return NSOrderedSame;
+}
+
 static NSString *LCSGNormalizeURL(NSString *urlStr) {
     if (!urlStr) return nil;
     NSString *trimmed = [urlStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (trimmed.length < 8) return nil;
     if (![trimmed hasPrefix:@"http://"] && ![trimmed hasPrefix:@"https://"]) return nil;
     return trimmed;
+}
+
+static NSURL *LCSGResolvedURL(NSString *urlString, NSString *baseString) {
+    if (!urlString) return nil;
+    NSString *trimmed = [urlString stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return nil;
+
+    NSURL *base = baseString.length > 0 ? [NSURL URLWithString:baseString] : nil;
+    NSURL *url = [NSURL URLWithString:trimmed relativeToURL:base];
+    if (url) return url.absoluteURL;
+
+    NSString *encoded = [trimmed stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+    return [NSURL URLWithString:encoded relativeToURL:base].absoluteURL;
 }
 
 static NSString *LCSGHashString(NSString *str) {
@@ -173,10 +260,40 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, copy) NSString *sourceName;
 @property (nonatomic, copy) NSString *sourceURL;
 @property (nonatomic, strong) NSArray<LCSGAppVersion *> *versions;
+@property (nonatomic, copy) NSString *badge; // nil / updated / new
+@property (nonatomic, copy) NSString *installedVersion;
+@property (nonatomic, assign) LCSGInstallStatus installStatus;
 @end
 
 @implementation LCSGAppItem
 @end
+
+static NSString *LCSGInstallStatusText(LCSGAppItem *app) {
+    switch (app.installStatus) {
+        case LCSGInstallStatusUpToDate:
+            return @"已安装·最新";
+        case LCSGInstallStatusOutdated:
+            return app.version.length > 0 ? [NSString stringWithFormat:@"已安装·可更新 v%@", app.version] : @"已安装·可更新";
+        case LCSGInstallStatusUnknown:
+            return @"已安装·版本未知";
+        case LCSGInstallStatusNone:
+        default:
+            return nil;
+    }
+}
+
+static NSString *LCSGVersionCompareText(LCSGAppItem *app) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (app.installedVersion.length > 0) {
+        [parts addObject:[NSString stringWithFormat:@"已安装 v%@", app.installedVersion]];
+    }
+    if (app.installStatus == LCSGInstallStatusUpToDate) {
+        [parts addObject:@"已是最新"];
+    } else if (app.version.length > 0) {
+        [parts addObject:[NSString stringWithFormat:@"可更新 v%@", app.version]];
+    }
+    return parts.count > 0 ? [parts componentsJoinedByString:@" · "] : @"";
+}
 
 @interface LCSGSourceRepo : NSObject
 @property (nonatomic, copy) NSString *url;
@@ -187,9 +304,19 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, strong) NSArray<LCSGAppItem *> *apps;
 @property (nonatomic, assign) BOOL isLoading;
 @property (nonatomic, copy) NSString *errorMessage;
+@property (nonatomic, assign) NSInteger updatedCount;
+@property (nonatomic, assign) NSInteger newCount;
+@property (nonatomic, readonly) NSInteger pendingCount;
 @end
 
 @implementation LCSGSourceRepo
+- (NSInteger)pendingCount {
+    NSInteger count = 0;
+    for (LCSGAppItem *app in self.apps) {
+        if (app.installStatus == LCSGInstallStatusOutdated) count += 1;
+    }
+    return count;
+}
 @end
 
 #pragma mark - Image Loader & Cache
@@ -305,7 +432,22 @@ static void LCSGLog(NSString *fmt, ...) {
 
 @end
 
-#pragma mark - LiveContainer Source Discovery & Parser
+#pragma mark - Source Version Update Tracker
+
+static NSString *LCSGUpdateKey(NSString *sourceURL, NSString *bundleID) {
+    return [NSString stringWithFormat:@"%@#%@", sourceURL ?: @"", bundleID ?: @""];
+}
+
+static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
+    if (![a isKindOfClass:[NSDictionary class]] || ![b isKindOfClass:[NSDictionary class]]) return NO;
+    NSArray *keys = @[@"version", @"date", @"description", @"downloadURL", @"size"];
+    for (NSString *key in keys) {
+        NSString *av = LCSGString(a[key]) ?: @"";
+        NSString *bv = LCSGString(b[key]) ?: @"";
+        if (![av isEqualToString:bv]) return NO;
+    }
+    return YES;
+}
 
 @interface LCSGSourceManager : NSObject
 @property (nonatomic, strong) NSMutableArray<LCSGSourceRepo *> *repos;
@@ -315,9 +457,703 @@ static void LCSGLog(NSString *fmt, ...) {
 - (void)reloadAllSourcesForceNetwork:(BOOL)forceNetwork onUpdate:(void (^)(void))onUpdate;
 - (void)addCustomSourceURL:(NSString *)urlString;
 - (void)removeCustomSourceURL:(NSString *)urlString;
-- (BOOL)isCustomSourceURL:(NSString *)urlString; // [PATCH] 是否为插件自己添加的自定义源
+- (BOOL)isCustomSourceURL:(NSString *)urlString;
 - (void)installAppWithDownloadURL:(NSString *)downloadURL fromVC:(UIViewController *)vc;
 @end
+
+@interface LCSGUpdateTracker : NSObject
++ (instancetype)shared;
+- (void)applyDiffsToRepo:(LCSGSourceRepo *)repo;
+- (NSArray<LCSGAppItem *> *)pendingAppsFromRepos:(NSArray<LCSGSourceRepo *> *)repos;
+- (NSInteger)globalPendingCount;
+- (NSInteger)pendingCountForRepo:(LCSGSourceRepo *)repo;
+- (void)forgetSourceURL:(NSString *)sourceURL;
+- (void)clearAllPending;
+@end
+
+@implementation LCSGUpdateTracker {
+    dispatch_queue_t _queue;
+    NSString *_storePath;
+    NSMutableDictionary *_seen;
+    NSMutableDictionary *_pending;
+}
+
++ (instancetype)shared {
+    static LCSGUpdateTracker *inst;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[LCSGUpdateTracker alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _queue = dispatch_queue_create("com.lcsourcegrid.updates", DISPATCH_QUEUE_SERIAL);
+        NSArray *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        NSString *dir = [caches.firstObject stringByAppendingPathComponent:@"LCSourceGridUpdates"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        _storePath = [dir stringByAppendingPathComponent:kLCSGUpdateSnapshotFileName];
+        [self loadStore];
+    }
+    return self;
+}
+
+- (void)loadStore {
+    NSData *data = [NSData dataWithContentsOfFile:_storePath];
+    _seen = [NSMutableDictionary dictionary];
+    _pending = [NSMutableDictionary dictionary];
+    if (!data) return;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    NSDictionary *root = [json isKindOfClass:[NSDictionary class]] ? json : @{};
+    if ([root[@"seen"] isKindOfClass:[NSDictionary class]]) _seen = [root[@"seen"] mutableCopy];
+    if ([root[@"pending"] isKindOfClass:[NSDictionary class]]) _pending = [root[@"pending"] mutableCopy];
+}
+
+- (void)saveStore {
+    NSDictionary *root = @{@"seen": _seen ?: @{}, @"pending": _pending ?: @{}};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+    if (data) [data writeToFile:_storePath atomically:YES];
+}
+
+- (NSDictionary *)snapshotForApp:(LCSGAppItem *)app {
+    return @{
+        @"version": app.version ?: @"",
+        @"date": app.versionDate ?: @"",
+        @"description": app.versionDescription ?: @"",
+        @"downloadURL": app.downloadURL ?: @"",
+        @"size": [NSString stringWithFormat:@"%lld", app.size]
+    };
+}
+
+- (void)applyDiffsToRepo:(LCSGSourceRepo *)repo {
+    if (!repo) return;
+    dispatch_sync(_queue, ^{
+        repo.updatedCount = 0;
+        repo.newCount = 0;
+        NSString *sourceURL = repo.url ?: @"";
+        if (sourceURL.length == 0) return;
+
+        BOOL sourceKnown = _seen[sourceURL] != nil;
+        NSMutableDictionary *seenSource = [_seen[sourceURL] mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSMutableSet *currentBundles = [NSMutableSet set];
+
+    for (LCSGAppItem *app in repo.apps) {
+        if (![app.bundleIdentifier isKindOfClass:[NSString class]] || app.bundleIdentifier.length == 0) {
+            app.badge = nil;
+            continue;
+        }
+        NSString *bundleID = app.bundleIdentifier;
+        NSString *key = LCSGUpdateKey(sourceURL, bundleID);
+        [currentBundles addObject:bundleID];
+
+        NSDictionary *prior = [seenSource[bundleID] isKindOfClass:[NSDictionary class]] ? seenSource[bundleID] : nil;
+        NSDictionary *current = [self snapshotForApp:app];
+        LCSGAppBadge badge = LCSGAppBadgeNone;
+
+        if (!prior) {
+            badge = sourceKnown ? LCSGAppBadgeNew : LCSGAppBadgeNone;
+        } else if (!LCSGSnapshotEqual(prior, current)) {
+            badge = LCSGAppBadgeUpdated;
+        } else {
+            [_pending removeObjectForKey:key];
+        }
+
+        if (badge != LCSGAppBadgeNone) {
+            _pending[key] = @{
+                @"badge": badge == LCSGAppBadgeNew ? @"new" : @"updated",
+                @"previousVersion": prior[@"version"] ?: @"",
+                @"currentVersion": current[@"version"] ?: @""
+            };
+            if (badge == LCSGAppBadgeNew) repo.newCount += 1;
+            else repo.updatedCount += 1;
+            app.badge = badge == LCSGAppBadgeNew ? @"new" : @"updated";
+        } else {
+            app.badge = nil;
+        }
+        seenSource[bundleID] = current;
+    }
+
+    for (NSString *bundleID in [seenSource allKeys]) {
+        if (![currentBundles containsObject:bundleID]) [seenSource removeObjectForKey:bundleID];
+    }
+    _seen[sourceURL] = seenSource;
+    [self saveStore];
+    });
+}
+
+- (NSArray<LCSGAppItem *> *)pendingAppsFromRepos:(NSArray<LCSGSourceRepo *> *)repos {
+    NSMutableDictionary<NSString *, LCSGAppItem *> *unique = [NSMutableDictionary dictionary];
+    for (LCSGSourceRepo *repo in repos) {
+        for (LCSGAppItem *app in repo.apps) {
+            if (app.installStatus != LCSGInstallStatusOutdated) continue;
+            NSString *key = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
+            LCSGAppItem *existing = unique[key];
+            if (!existing) {
+                unique[key] = app;
+                continue;
+            }
+            NSComparisonResult comparison = LCSGCompareVersionStrings(existing.version, app.version);
+            if (comparison == NSOrderedDescending) unique[key] = app;
+        }
+    }
+    return unique.allValues;
+}
+
+- (NSInteger)pendingCountForRepo:(LCSGSourceRepo *)repo {
+    NSInteger count = 0;
+    for (LCSGAppItem *app in repo.apps) {
+        if (app.installStatus == LCSGInstallStatusOutdated) count += 1;
+    }
+    return count;
+}
+
+- (NSInteger)globalPendingCount {
+    NSInteger count = 0;
+    for (LCSGSourceRepo *repo in [LCSGSourceManager shared].repos) count += [self pendingCountForRepo:repo];
+    return count;
+}
+
+- (void)forgetSourceURL:(NSString *)sourceURL {
+    if (!sourceURL.length) return;
+    dispatch_sync(_queue, ^{
+        [_seen removeObjectForKey:sourceURL];
+        NSString *prefix = [sourceURL stringByAppendingString:@"#"];
+        for (NSString *key in [_pending allKeys]) {
+            if ([key hasPrefix:prefix]) [_pending removeObjectForKey:key];
+        }
+        [self saveStore];
+    });
+}
+
+- (void)clearAllPending {
+    dispatch_sync(_queue, ^{
+        [_pending removeAllObjects];
+        [self saveStore];
+    });
+    for (LCSGSourceRepo *repo in [LCSGSourceManager shared].repos) {
+        repo.updatedCount = 0;
+        repo.newCount = 0;
+        for (LCSGAppItem *app in repo.apps) app.badge = nil;
+    }
+}
+
+@end
+
+@interface LCSGInstalledAppRegistry : NSObject
++ (instancetype)shared;
+- (NSDictionary<NSString *, NSString *> *)installedVersions;
+- (void)reload;
+@end
+
+@implementation LCSGInstalledAppRegistry {
+    NSMutableDictionary<NSString *, NSString *> *_versions;
+}
+
++ (instancetype)shared {
+    static LCSGInstalledAppRegistry *inst;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[LCSGInstalledAppRegistry alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _versions = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+
+- (NSDictionary<NSString *, NSString *> *)installedVersions {
+    @synchronized(self) {
+        return [_versions copy];
+    }
+}
+
+- (void)reload {
+    @synchronized(self) {
+        [_versions removeAllObjects];
+        NSArray<NSString *> *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSString *appsDirectory = [documents.firstObject stringByAppendingPathComponent:@"Applications"];
+        [self addAppsInDirectory:appsDirectory];
+    }
+}
+
+- (void)addAppsInDirectory:(NSString *)rootPath {
+    if (rootPath.length == 0) return;
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSError *error = nil;
+    NSArray<NSString *> *topLevelItems = [fileManager contentsOfDirectoryAtPath:rootPath error:&error];
+    if (error || topLevelItems.count == 0) return;
+
+    for (NSString *folderName in topLevelItems) {
+        NSString *folderPath = [rootPath stringByAppendingPathComponent:folderName];
+        BOOL isDirectory = NO;
+        if (![fileManager fileExistsAtPath:folderPath isDirectory:&isDirectory] || !isDirectory) continue;
+
+        NSString *appPath = folderPath;
+        if (![folderName hasSuffix:@".app"]) {
+            NSArray<NSString *> *innerItems = [fileManager contentsOfDirectoryAtPath:folderPath error:nil];
+            for (NSString *innerName in innerItems ?: @[]) {
+                if ([innerName hasSuffix:@".app"]) {
+                    appPath = [folderPath stringByAppendingPathComponent:innerName];
+                    break;
+                }
+            }
+        }
+
+        NSString *infoPlistPath = [appPath stringByAppendingPathComponent:@"Info.plist"];
+        NSDictionary *infoDictionary = [NSDictionary dictionaryWithContentsOfFile:infoPlistPath];
+        NSString *bundleID = LCSGString(infoDictionary[@"CFBundleIdentifier"]);
+        NSString *installedVersion = LCSGString(infoDictionary[@"CFBundleShortVersionString"]) ?: LCSGString(infoDictionary[@"CFBundleVersion"]);
+        if (bundleID.length > 0 && installedVersion.length > 0) {
+            _versions[bundleID] = installedVersion;
+        }
+    }
+}
+
+@end
+
+#pragma mark - IPA Exporter
+
+typedef NS_ENUM(NSInteger, LCSGExportState) {
+    LCSGExportStateNone = 0,
+    LCSGExportStateDownloading = 1,
+    LCSGExportStateReady = 2,
+    LCSGExportStateFailed = 3
+};
+
+static NSString *LCSGSanitizeFileName(NSString *name) {
+    NSString *clean = name ?: @"";
+    NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/\\:?%*|\"<>"];
+    clean = [[clean componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@"-"];
+    clean = [clean stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return clean.length > 0 ? clean : @"LCSourceGrid";
+}
+
+@interface LCSGExporter : NSObject <NSURLSessionDownloadDelegate>
+@property (nonatomic, copy) void (^progressHandler)(double progress, long long bytesWritten, long long expectedBytes);
+@property (nonatomic, strong) NSURLSession *session;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *state;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSURLSessionDownloadTask *> *tasks;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *taskIDByKey;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSDictionary *> *metaByTaskID;
++ (instancetype)shared;
+- (NSURL *)exportDirectoryURL;
+- (LCSGExportState)stateForApp:(LCSGAppItem *)app;
+- (NSURL *)fileURLForApp:(LCSGAppItem *)app;
+- (NSURL *)savedFileURLForApp:(LCSGAppItem *)app;
+- (void)deleteSavedFileForApp:(LCSGAppItem *)app;
+- (void)removePendingInstallEntriesForFileURLs:(NSArray<NSURL *> *)fileURLs;
+- (NSString *)detailTextForApp:(LCSGAppItem *)app;
+- (NSString *)errorForApp:(LCSGAppItem *)app;
+- (double)progressForApp:(LCSGAppItem *)app;
+- (void)downloadApp:(LCSGAppItem *)app completion:(void (^)(void))completion;
+- (void)downloadApp:(LCSGAppItem *)app progress:(void (^)(double progress, long long bytesWritten, long long expectedBytes))progress completion:(void (^)(void))completion;
+- (void)cancelDownloadApp:(LCSGAppItem *)app;
+- (void)restoreReadyStateForApps:(NSArray<LCSGAppItem *> *)apps;
+- (NSArray<LCSGAppItem *> *)readyAppsFromApps:(NSArray<LCSGAppItem *> *)apps;
+- (NSArray<NSURL *> *)readyFileURLsForApps:(NSArray<LCSGAppItem *> *)apps;
+- (NSArray<LCSGAppItem *> *)readyAppItemsFromExportedIPAs;
+@end
+
+@implementation LCSGExporter
+
++ (instancetype)shared {
+    static LCSGExporter *inst;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[LCSGExporter alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 60.0;
+        cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
+        _state = [NSMutableDictionary dictionary];
+        _tasks = [NSMutableDictionary dictionary];
+        _taskIDByKey = [NSMutableDictionary dictionary];
+        _metaByTaskID = [NSMutableDictionary dictionary];
+        [self exportDirectoryURL];
+    }
+    return self;
+}
+
+- (NSURL *)exportDirectoryURL {
+    NSURL *documents = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *directory = [documents URLByAppendingPathComponent:@"LCSourceGrid/ExportedIPAs" isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil];
+    return directory;
+}
+
+- (NSString *)stateKeyForApp:(LCSGAppItem *)app {
+    if (app.bundleIdentifier.length > 0) return app.bundleIdentifier;
+    return app.name.length > 0 ? app.name : [NSString stringWithFormat:@"IPA-%p", app];
+}
+
+- (LCSGExportState)stateForApp:(LCSGAppItem *)app {
+    NSDictionary *saved = _state[[self stateKeyForApp:app]];
+    return (LCSGExportState)[saved[@"state"] integerValue];
+}
+
+- (NSURL *)fileURLForApp:(LCSGAppItem *)app {
+    NSString *base = LCSGSanitizeFileName(app.name.length > 0 ? app.name : app.bundleIdentifier);
+    NSString *version = app.version.length > 0 ? [NSString stringWithFormat:@"-%@", app.version] : @"";
+    NSString *fileName = [[base stringByAppendingString:version] stringByAppendingPathExtension:@"ipa"];
+    return [[self exportDirectoryURL] URLByAppendingPathComponent:fileName];
+}
+
+- (BOOL)isValidIPAAtPath:(NSString *)path {
+    if (path.length == 0) return NO;
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    if (![fileManager fileExistsAtPath:path]) return NO;
+    NSDictionary *attributes = [fileManager attributesOfItemAtPath:path error:nil];
+    NSNumber *size = attributes[NSFileSize];
+    if (size.longLongValue <= 0) return NO;
+
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!handle) return NO;
+    NSData *magic = [handle readDataOfLength:2];
+    [handle closeFile];
+    if (magic.length < 2) return NO;
+    const unsigned char *bytes = magic.bytes;
+    return bytes[0] == 0x50 && bytes[1] == 0x4B; // P K
+}
+
+- (NSURL *)savedFileURLForApp:(LCSGAppItem *)app {
+    NSDictionary *saved = _state[[self stateKeyForApp:app]];
+    NSString *path = saved[@"path"];
+    if (path.length > 0 && [self isValidIPAAtPath:path]) {
+        return [NSURL fileURLWithPath:path];
+    }
+    NSURL *defaultURL = [self fileURLForApp:app];
+    return [self isValidIPAAtPath:defaultURL.path] ? defaultURL : nil;
+}
+
+- (void)deleteSavedFileForApp:(LCSGAppItem *)app {
+    [self cancelDownloadApp:app];
+
+    NSString *key = [self stateKeyForApp:app];
+    NSDictionary *savedState = _state[key];
+    NSString *savedPath = savedState[@"path"];
+    NSURL *savedFileURL = [self savedFileURLForApp:app];
+    NSURL *defaultFileURL = [self fileURLForApp:app];
+
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSURL *directory = [self exportDirectoryURL];
+    NSArray<NSURL *> *files = [fileManager contentsOfDirectoryAtURL:directory
+                                                 includingPropertiesForKeys:nil
+                                                                    options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                                      error:nil] ?: @[];
+
+    NSString *sanitizedName = LCSGSanitizeFileName(app.name.length > 0 ? app.name : app.bundleIdentifier);
+    NSString *sanitizedBundle = LCSGSanitizeFileName(app.bundleIdentifier);
+    NSString *versionSuffix = app.version.length > 0 ? [NSString stringWithFormat:@"-%@", app.version] : @"";
+
+    for (NSURL *fileURL in files) {
+        if (![[fileURL.pathExtension lowercaseString] isEqualToString:@"ipa"]) continue;
+        NSString *baseName = fileURL.lastPathComponent.stringByDeletingPathExtension;
+        BOOL matchesName = [baseName isEqualToString:[sanitizedName stringByAppendingString:versionSuffix]] ||
+                           [baseName hasPrefix:[sanitizedName stringByAppendingString:@"-"]];
+        BOOL matchesBundle = sanitizedBundle.length > 0 && [baseName containsString:sanitizedBundle];
+        if (matchesName || matchesBundle) {
+            [fileManager removeItemAtURL:fileURL error:nil];
+        }
+    }
+
+    if (savedPath.length > 0) [fileManager removeItemAtPath:savedPath error:nil];
+    if (savedFileURL) [fileManager removeItemAtURL:savedFileURL error:nil];
+    if (defaultFileURL) [fileManager removeItemAtURL:defaultFileURL error:nil];
+
+    [self.state removeObjectForKey:key];
+
+    NSMutableArray<NSURL *> *removedFileURLs = [NSMutableArray array];
+    if (savedFileURL) [removedFileURLs addObject:savedFileURL];
+    if (defaultFileURL) [removedFileURLs addObject:defaultFileURL];
+    [self removePendingInstallEntriesForFileURLs:removedFileURLs];
+}
+
+- (void)removePendingInstallEntriesForFileURLs:(NSArray<NSURL *> *)fileURLs {
+    NSArray<NSString *> *existing = LCSGPendingInstallPaths();
+    NSMutableSet<NSString *> *removedPaths = [NSMutableSet set];
+    for (NSURL *fileURL in fileURLs) {
+        if (fileURL.path.length > 0) [removedPaths addObject:fileURL.path];
+    }
+
+    NSMutableArray<NSString *> *keptPaths = [NSMutableArray array];
+    for (NSString *path in existing) {
+        if (![removedPaths containsObject:path]) [keptPaths addObject:path];
+    }
+    LCSGSetPendingInstallPaths(keptPaths);
+}
+
+- (NSString *)detailTextForApp:(LCSGAppItem *)app {
+    NSURL *savedFileURL = [self savedFileURLForApp:app];
+    if (savedFileURL) {
+        NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:savedFileURL.path error:nil];
+        NSNumber *size = attributes[NSFileSize];
+        if (size) return [NSString stringWithFormat:@"已下载 · %@", LCSGFormatByteSize(size.longLongValue)];
+        return @"已下载";
+    }
+
+    NSString *key = [self stateKeyForApp:app];
+    NSDictionary *saved = _state[key];
+    LCSGExportState state = [self stateForApp:app];
+    switch (state) {
+        case LCSGExportStateDownloading: {
+            long long expectedBytes = [saved[@"expectedBytes"] longLongValue];
+            long long bytesWritten = [saved[@"bytesWritten"] longLongValue];
+            double progress = [saved[@"progress"] doubleValue];
+            if (expectedBytes > 0) {
+                return [NSString stringWithFormat:@"IPA 下载中… %.0f%%", progress * 100.0];
+            }
+            return [NSString stringWithFormat:@"IPA 下载中… %@", LCSGFormatByteSize(bytesWritten)];
+        }
+        case LCSGExportStateReady: {
+            NSURL *fileURL = [self savedFileURLForApp:app];
+            NSDictionary *attributes = fileURL ? [[NSFileManager defaultManager] attributesOfItemAtPath:fileURL.path error:nil] : nil;
+            NSNumber *size = attributes[NSFileSize];
+            if (size) return [NSString stringWithFormat:@"已下载 · %@", LCSGFormatByteSize(size.longLongValue)];
+            return @"已下载";
+        }
+        case LCSGExportStateFailed: {
+            NSString *error = saved[@"error"];
+            return error.length > 0 ? [NSString stringWithFormat:@"下载失败：%@", error] : @"下载失败，可重试";
+        }
+        case LCSGExportStateNone:
+        default:
+            return @"尚未下载";
+    }
+}
+
+- (NSString *)errorForApp:(LCSGAppItem *)app {
+    NSDictionary *saved = _state[[self stateKeyForApp:app]];
+    NSString *error = saved[@"error"];
+    return error.length > 0 ? error : nil;
+}
+
+- (double)progressForApp:(LCSGAppItem *)app {
+    NSDictionary *saved = _state[[self stateKeyForApp:app]];
+    return [saved[@"progress"] doubleValue];
+}
+
+- (void)downloadApp:(LCSGAppItem *)app completion:(void (^)(void))completion {
+    [self downloadApp:app progress:nil completion:completion];
+}
+
+- (void)downloadApp:(LCSGAppItem *)app progress:(void (^)(double progress, long long bytesWritten, long long expectedBytes))progress completion:(void (^)(void))completion {
+    NSString *key = [self stateKeyForApp:app];
+    if (app.downloadURL.length == 0) {
+        _state[key] = @{ @"state": @(LCSGExportStateFailed), @"error": @"缺少 IPA 下载地址" };
+        if (completion) completion();
+        return;
+    }
+
+    NSURL *downloadURL = LCSGResolvedURL(app.downloadURL, app.sourceURL);
+    if (!downloadURL) {
+        _state[key] = @{ @"state": @(LCSGExportStateFailed), @"error": @"IPA 下载地址无效" };
+        if (completion) completion();
+        return;
+    }
+
+    NSURLSessionDownloadTask *existingTask = _tasks[key];
+    if (existingTask) [existingTask cancel];
+    [_tasks removeObjectForKey:key];
+    [_taskIDByKey removeObjectForKey:key];
+
+    NSURL *fileURL = [self fileURLForApp:app];
+    _state[key] = @{
+        @"state": @(LCSGExportStateDownloading),
+        @"progress": @(0.0),
+        @"bytesWritten": @(0),
+        @"expectedBytes": @(0)
+    };
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:downloadURL];
+    request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    request.timeoutInterval = 60.0;
+    [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) LCSourceGrid" forHTTPHeaderField:@"User-Agent"];
+
+    NSURLSessionDownloadTask *task = [self.session downloadTaskWithRequest:request];
+    NSDictionary *meta = @{
+        @"key": key,
+        @"app": app,
+        @"fileURL": fileURL,
+        @"completion": completion ? [completion copy] : [NSNull null],
+        @"progress": progress ? [progress copy] : [NSNull null]
+    };
+    _tasks[key] = task;
+    _taskIDByKey[key] = @(task.taskIdentifier);
+    _metaByTaskID[@(task.taskIdentifier)] = meta;
+    [task resume];
+}
+
+- (void)cancelDownloadApp:(LCSGAppItem *)app {
+    NSString *key = [self stateKeyForApp:app];
+    NSURLSessionDownloadTask *task = _tasks[key];
+    if (task) {
+        [task cancel];
+        [_metaByTaskID removeObjectForKey:@(task.taskIdentifier)];
+    }
+    [_tasks removeObjectForKey:key];
+    [_taskIDByKey removeObjectForKey:key];
+    [self.state removeObjectForKey:key];
+}
+
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)downloadTask didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+    if (http && http.statusCode >= 400) {
+        NSDictionary *meta = _metaByTaskID[@(downloadTask.taskIdentifier)];
+        NSString *key = meta[@"key"];
+        self->_state[key] = @{
+            @"state": @(LCSGExportStateFailed),
+            @"error": [NSString stringWithFormat:@"HTTP %ld", (long)http.statusCode]
+        };
+        completionHandler(NSURLSessionResponseCancel);
+    } else {
+        completionHandler(NSURLSessionResponseAllow);
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)downloadTask didWriteData:(int64_t)bytesWritten totalBytesWritten:(int64_t)totalBytesWritten totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    NSDictionary *meta = _metaByTaskID[@(downloadTask.taskIdentifier)];
+    NSString *key = meta[@"key"];
+    double progress = totalBytesExpectedToWrite > 0 ? (double)totalBytesWritten / (double)totalBytesExpectedToWrite : 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSMutableDictionary *saved = [self->_state[key] mutableCopy] ?: [NSMutableDictionary dictionary];
+        saved[@"progress"] = @(progress);
+        saved[@"bytesWritten"] = @(totalBytesWritten);
+        saved[@"expectedBytes"] = @(totalBytesExpectedToWrite);
+        self->_state[key] = saved;
+
+        id progressObject = meta[@"progress"];
+        if (![progressObject isKindOfClass:[NSNull class]]) {
+            void (^progressBlock)(double, long long, long long) = progressObject;
+            progressBlock(progress, totalBytesWritten, totalBytesExpectedToWrite);
+        }
+    });
+}
+
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)downloadTask didFinishDownloadingToURL:(NSURL *)location {
+    NSDictionary *meta = _metaByTaskID[@(downloadTask.taskIdentifier)];
+    if (!meta) return;
+
+    NSURL *fileURL = meta[@"fileURL"];
+    BOOL validIPA = [self isValidIPAAtPath:location.path];
+    [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
+    NSError *moveError = nil;
+    BOOL saved = validIPA && [[NSFileManager defaultManager] moveItemAtURL:location toURL:fileURL error:&moveError];
+    NSString *key = meta[@"key"];
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (saved) {
+            self->_state[key] = @{ @"state": @(LCSGExportStateReady), @"path": fileURL.path ?: @"" };
+        } else {
+            NSString *error = validIPA ? (moveError.localizedDescription ?: @"保存 IPA 失败") : @"下载内容不是有效 IPA";
+            self->_state[key] = @{ @"state": @(LCSGExportStateFailed), @"error": error };
+        }
+
+        id completionObject = meta[@"completion"];
+        if (![completionObject isKindOfClass:[NSNull class]]) {
+            void (^completionBlock)(void) = completionObject;
+            completionBlock();
+        }
+    });
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    NSDictionary *meta = _metaByTaskID[@(task.taskIdentifier)];
+    if (!meta) return;
+
+    NSString *key = meta[@"key"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (error) {
+            NSDictionary *existing = self->_state[key];
+            NSString *existingError = existing[@"error"];
+            BOOL cancelled = [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled;
+            if (!(existingError.length > 0 && cancelled)) {
+                self->_state[key] = @{ @"state": @(LCSGExportStateFailed), @"error": error.localizedDescription ?: @"下载失败" };
+            }
+            id completionObject = meta[@"completion"];
+            if (![completionObject isKindOfClass:[NSNull class]]) {
+                void (^completionBlock)(void) = completionObject;
+                completionBlock();
+            }
+        }
+
+        [self->_tasks removeObjectForKey:key];
+        [self->_taskIDByKey removeObjectForKey:key];
+        [self->_metaByTaskID removeObjectForKey:@(task.taskIdentifier)];
+    });
+}
+
+- (void)restoreReadyStateForApps:(NSArray<LCSGAppItem *> *)apps {
+    for (LCSGAppItem *app in apps) {
+        NSURL *fileURL = [self fileURLForApp:app];
+        if ([self isValidIPAAtPath:fileURL.path]) {
+            _state[[self stateKeyForApp:app]] = @{ @"state": @(LCSGExportStateReady), @"path": fileURL.path ?: @"" };
+        }
+    }
+}
+
+- (NSArray<LCSGAppItem *> *)readyAppsFromApps:(NSArray<LCSGAppItem *> *)apps {
+    NSMutableArray<LCSGAppItem *> *readyApps = [NSMutableArray array];
+    for (LCSGAppItem *app in apps) {
+        if ([self savedFileURLForApp:app]) [readyApps addObject:app];
+    }
+    return readyApps;
+}
+
+- (NSArray<NSURL *> *)readyFileURLsForApps:(NSArray<LCSGAppItem *> *)apps {
+    NSMutableArray<NSURL *> *files = [NSMutableArray array];
+    for (LCSGAppItem *app in apps) {
+        NSURL *fileURL = [self savedFileURLForApp:app];
+        if (fileURL) [files addObject:fileURL];
+    }
+    return files;
+}
+
+- (NSArray<LCSGAppItem *> *)readyAppItemsFromExportedIPAs {
+    NSURL *directory = [self exportDirectoryURL];
+    NSArray<NSURL *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:directory
+                                                          includingPropertiesForKeys:nil
+                                                                             options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                                               error:nil];
+    NSMutableArray<LCSGAppItem *> *items = [NSMutableArray array];
+    for (NSURL *fileURL in files) {
+        if (![[fileURL.pathExtension lowercaseString] isEqualToString:@"ipa"]) continue;
+        if (![self isValidIPAAtPath:fileURL.path]) continue;
+
+        NSString *fileName = fileURL.lastPathComponent.stringByDeletingPathExtension;
+        NSString *name = fileName;
+        NSString *version = @"";
+        NSRange dashRange = [fileName rangeOfString:@"-" options:NSBackwardsSearch];
+        if (dashRange.location != NSNotFound) {
+            version = [fileName substringFromIndex:dashRange.location + 1];
+            name = [fileName substringToIndex:dashRange.location];
+        }
+
+        LCSGAppItem *app = [[LCSGAppItem alloc] init];
+        app.name = name;
+        app.bundleIdentifier = fileName;
+        app.version = version;
+        [items addObject:app];
+    }
+    return items;
+}
+
+@end
+
+#pragma mark - LiveContainer Source Discovery & Parser
 
 @implementation LCSGSourceManager {
     NSURLSession *_session;
@@ -526,6 +1362,7 @@ static void LCSGLog(NSString *fmt, ...) {
     [list removeObject:urlString];
     [ud setObject:list forKey:kLCSGCustomSourcesKey];
     [ud synchronize];
+    [[LCSGUpdateTracker shared] forgetSourceURL:urlString];
 }
 
 // [PATCH] 判断某个源 URL 是否为插件自己添加的自定义源；LiveContainer 自带源不在 kLCSGCustomSourcesKey 里，返回 NO
@@ -534,6 +1371,32 @@ static void LCSGLog(NSString *fmt, ...) {
     if (!norm) return NO;
     NSArray *custom = [[NSUserDefaults standardUserDefaults] arrayForKey:kLCSGCustomSourcesKey];
     return [custom containsObject:norm];
+}
+
+- (void)applyInstalledStatusToRepo:(LCSGSourceRepo *)repo {
+    if (!repo) return;
+    NSDictionary<NSString *, NSString *> *installedVersions = [[LCSGInstalledAppRegistry shared] installedVersions];
+    for (LCSGAppItem *app in repo.apps) {
+        NSString *bundleID = app.bundleIdentifier;
+        NSString *installedVersion = bundleID.length > 0 ? installedVersions[bundleID] : nil;
+        if (installedVersion.length == 0) {
+            app.installedVersion = nil;
+            app.installStatus = LCSGInstallStatusNone;
+            app.badge = nil;
+            continue;
+        }
+        app.installedVersion = installedVersion;
+        NSArray<NSNumber *> *installedComponents = LCSGVersionComponents(installedVersion);
+        NSArray<NSNumber *> *sourceComponents = LCSGVersionComponents(app.version);
+        if (!installedComponents || !sourceComponents) {
+            app.installStatus = LCSGInstallStatusUnknown;
+            app.badge = nil;
+            continue;
+        }
+        NSComparisonResult comparison = LCSGCompareVersionStrings(installedVersion, app.version);
+        app.installStatus = comparison == NSOrderedDescending ? LCSGInstallStatusOutdated : LCSGInstallStatusUpToDate;
+        app.badge = app.installStatus == LCSGInstallStatusOutdated ? @"updated" : nil;
+    }
 }
 
 - (BOOL)parseJSONData:(NSData *)data intoRepo:(LCSGSourceRepo *)repo {
@@ -628,6 +1491,7 @@ static void LCSGLog(NSString *fmt, ...) {
 }
 
 - (void)reloadAllSourcesForceNetwork:(BOOL)forceNetwork onUpdate:(void (^)(void))onUpdate {
+    [[LCSGInstalledAppRegistry shared] reload];
     NSArray<NSString *> *urls = [self discoverAllSourceURLs];
     [self.repos removeAllObjects];
 
@@ -644,6 +1508,8 @@ static void LCSGLog(NSString *fmt, ...) {
             NSData *cachedData = [NSData dataWithContentsOfFile:cachePath];
             if ([self parseJSONData:cachedData intoRepo:repo]) {
                 repo.isLoading = NO;
+                [[LCSGUpdateTracker shared] applyDiffsToRepo:repo];
+                [self applyInstalledStatusToRepo:repo];
             }
         }
     }
@@ -667,6 +1533,8 @@ static void LCSGLog(NSString *fmt, ...) {
                 ok = [self parseJSONData:data intoRepo:repo];
                 if (ok) {
                     [data writeToFile:cachePath atomically:YES];
+                    [[LCSGUpdateTracker shared] applyDiffsToRepo:repo];
+                    [self applyInstalledStatusToRepo:repo];
                 }
             }
             if (!ok) {
@@ -852,8 +1720,13 @@ static void LCSGLog(NSString *fmt, ...) {
 
     if (repo.isLoading) {
         _countBadge.text = @" 加载中 ";
+        _countBadge.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.12];
+    } else if (repo.pendingCount > 0) {
+        _countBadge.text = [NSString stringWithFormat:@" 更新 %ld ", (long)repo.pendingCount];
+        _countBadge.backgroundColor = [[UIColor systemRedColor] colorWithAlphaComponent:0.12];
     } else {
         _countBadge.text = [NSString stringWithFormat:@" %lu 个 ", (unsigned long)repo.apps.count];
+        _countBadge.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.12];
     }
 
     self.currentIconURL = repo.iconURL;
@@ -884,6 +1757,7 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, strong) UIImageView *iconView;
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *versionLabel;
+@property (nonatomic, strong) UILabel *badgeLabel;
 @property (nonatomic, copy) NSString *currentIconURL;
 - (void)configureWithApp:(LCSGAppItem *)app;
 @end
@@ -912,18 +1786,33 @@ static void LCSGLog(NSString *fmt, ...) {
         _versionLabel.font = [UIFont systemFontOfSize:10];
         _versionLabel.textColor = [UIColor secondaryLabelColor];
         _versionLabel.textAlignment = NSTextAlignmentCenter;
-        _versionLabel.numberOfLines = 1;
+        _versionLabel.numberOfLines = 2;
         _versionLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+        _badgeLabel = [[UILabel alloc] init];
+        _badgeLabel.font = [UIFont systemFontOfSize:9 weight:UIFontWeightBold];
+        _badgeLabel.textColor = [UIColor whiteColor];
+        _badgeLabel.backgroundColor = [UIColor systemRedColor];
+        _badgeLabel.textAlignment = NSTextAlignmentCenter;
+        _badgeLabel.layer.cornerRadius = 8;
+        _badgeLabel.layer.masksToBounds = YES;
+        _badgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
         [self.contentView addSubview:_iconView];
         [self.contentView addSubview:_nameLabel];
         [self.contentView addSubview:_versionLabel];
+        [_iconView addSubview:_badgeLabel];
 
         [NSLayoutConstraint activateConstraints:@[
             [_iconView.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:4],
             [_iconView.centerXAnchor constraintEqualToAnchor:self.contentView.centerXAnchor],
             [_iconView.widthAnchor constraintEqualToAnchor:self.contentView.widthAnchor multiplier:0.78],
             [_iconView.heightAnchor constraintEqualToAnchor:_iconView.widthAnchor],
+
+            [_badgeLabel.topAnchor constraintEqualToAnchor:_iconView.topAnchor constant:-2],
+            [_badgeLabel.trailingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:-2],
+            [_badgeLabel.heightAnchor constraintEqualToConstant:16],
+            [_badgeLabel.widthAnchor constraintGreaterThanOrEqualToConstant:34],
 
             [_nameLabel.topAnchor constraintEqualToAnchor:_iconView.bottomAnchor constant:5],
             [_nameLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:2],
@@ -939,7 +1828,16 @@ static void LCSGLog(NSString *fmt, ...) {
 
 - (void)configureWithApp:(LCSGAppItem *)app {
     _nameLabel.text = app.name;
-    _versionLabel.text = app.version.length > 0 ? [NSString stringWithFormat:@"v%@", app.version] : app.sourceName;
+    NSString *compareText = LCSGVersionCompareText(app);
+    _versionLabel.text = compareText.length > 0 ? compareText : (app.version.length > 0 ? [NSString stringWithFormat:@"v%@", app.version] : app.sourceName);
+    _badgeLabel.hidden = app.badge.length == 0;
+    if ([app.badge isEqualToString:@"new"]) {
+        _badgeLabel.text = @"新增";
+        _badgeLabel.backgroundColor = [UIColor systemOrangeColor];
+    } else if ([app.badge isEqualToString:@"updated"]) {
+        _badgeLabel.text = @"更新";
+        _badgeLabel.backgroundColor = [UIColor systemRedColor];
+    }
 
     self.currentIconURL = app.iconURL;
     _iconView.image = [UIImage systemImageNamed:@"app.fill"];
@@ -963,6 +1861,7 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *metaLabel;
 @property (nonatomic, strong) UILabel *descLabel;
+@property (nonatomic, strong) UILabel *badgeLabel;
 @property (nonatomic, strong) UIButton *installButton;
 @property (nonatomic, copy) NSString *currentIconURL;
 @property (nonatomic, copy) void (^onInstallTap)(void);
@@ -1009,17 +1908,32 @@ static void LCSGLog(NSString *fmt, ...) {
         _installButton.translatesAutoresizingMaskIntoConstraints = NO;
         [_installButton addTarget:self action:@selector(handleInstallTap) forControlEvents:UIControlEventTouchUpInside];
 
+        _badgeLabel = [[UILabel alloc] init];
+        _badgeLabel.font = [UIFont systemFontOfSize:9 weight:UIFontWeightBold];
+        _badgeLabel.textColor = [UIColor whiteColor];
+        _badgeLabel.backgroundColor = [UIColor systemRedColor];
+        _badgeLabel.textAlignment = NSTextAlignmentCenter;
+        _badgeLabel.layer.cornerRadius = 8;
+        _badgeLabel.layer.masksToBounds = YES;
+        _badgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
         [self.contentView addSubview:_iconView];
         [self.contentView addSubview:_nameLabel];
         [self.contentView addSubview:_metaLabel];
         [self.contentView addSubview:_descLabel];
         [self.contentView addSubview:_installButton];
+        [_iconView addSubview:_badgeLabel];
 
         [NSLayoutConstraint activateConstraints:@[
             [_iconView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:12],
             [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
             [_iconView.widthAnchor constraintEqualToConstant:52],
             [_iconView.heightAnchor constraintEqualToConstant:52],
+
+            [_badgeLabel.topAnchor constraintEqualToAnchor:_iconView.topAnchor constant:-2],
+            [_badgeLabel.trailingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:-2],
+            [_badgeLabel.heightAnchor constraintEqualToConstant:16],
+            [_badgeLabel.widthAnchor constraintGreaterThanOrEqualToConstant:34],
 
             [_installButton.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-12],
             [_installButton.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
@@ -1052,8 +1966,18 @@ static void LCSGLog(NSString *fmt, ...) {
     if (app.version.length > 0) [parts addObject:app.version];
     if (app.size > 0) [parts addObject:LCSGFormatByteSize(app.size)];
     if (app.bundleIdentifier.length > 0) [parts addObject:app.bundleIdentifier];
+    NSString *installStatusText = LCSGInstallStatusText(app);
+    if (installStatusText.length > 0) [parts addObject:installStatusText];
     _metaLabel.text = [parts componentsJoinedByString:@" · "];
     _descLabel.text = app.subtitle.length > 0 ? app.subtitle : (app.localizedDescription.length > 0 ? app.localizedDescription : app.sourceName);
+    _badgeLabel.hidden = app.badge.length == 0;
+    if ([app.badge isEqualToString:@"new"]) {
+        _badgeLabel.text = @"新增";
+        _badgeLabel.backgroundColor = [UIColor systemOrangeColor];
+    } else if ([app.badge isEqualToString:@"updated"]) {
+        _badgeLabel.text = @"更新";
+        _badgeLabel.backgroundColor = [UIColor systemRedColor];
+    }
 
     UIColor *accent = LCSGColorFromHex(app.tintColorHex);
     _installButton.backgroundColor = accent ?: [UIColor systemBlueColor];
@@ -1140,7 +2064,9 @@ static void LCSGLog(NSString *fmt, ...) {
     nameLbl.numberOfLines = 2;
 
     UILabel *subLbl = [[UILabel alloc] init];
-    subLbl.text = [NSString stringWithFormat:@"%@ · %@", self.app.developerName.length > 0 ? self.app.developerName : self.app.sourceName, self.app.bundleIdentifier];
+    NSString *detailSubtitle = [NSString stringWithFormat:@"%@ · %@", self.app.developerName.length > 0 ? self.app.developerName : self.app.sourceName, self.app.bundleIdentifier];
+    NSString *installStatusText = LCSGInstallStatusText(self.app);
+    subLbl.text = installStatusText.length > 0 ? [NSString stringWithFormat:@"%@ · %@", detailSubtitle, installStatusText] : detailSubtitle;
     subLbl.font = [UIFont systemFontOfSize:12];
     subLbl.textColor = [UIColor secondaryLabelColor];
     subLbl.numberOfLines = 2;
@@ -1265,6 +2191,581 @@ static void LCSGLog(NSString *fmt, ...) {
 
 @end
 
+#pragma mark - IPA Export Controller
+
+@interface LCSGExportViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, copy) NSArray<LCSGAppItem *> *apps;
+@property (nonatomic, copy) NSArray<LCSGAppItem *> *initialApps;
+@property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UIAlertController *progressAlert;
+@property (nonatomic, strong) UIView *batchProgressBar;
+@property (nonatomic, strong) UIButton *installAllButton;
+@property (nonatomic, strong) UIButton *selectAllButton;
+@property (nonatomic, strong) UIButton *clearSelectedButton;
+@property (nonatomic, copy) NSArray *pendingInstallURLs;
+@property (nonatomic, strong) NSMutableIndexSet *selectedRows;
+@property (nonatomic, strong) UILabel *diagnosticLabel;
+@end
+
+@implementation LCSGExportViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"IPA 导出 · build-49";
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+
+    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    self.tableView.dataSource = self;
+    self.tableView.delegate = self;
+    self.tableView.rowHeight = 64;
+    self.tableView.estimatedRowHeight = 64;
+    self.tableView.hidden = NO;
+    self.tableView.alpha = 1.0;
+    self.tableView.backgroundView = nil;
+    self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.tableView];
+    self.selectedRows = [NSMutableIndexSet indexSet];
+
+    UIView *actionBar = [[UIView alloc] init];
+    actionBar.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:actionBar];
+
+    UIStackView *primaryRow = [self actionRow];
+    UIStackView *secondaryRow = [self actionRow];
+
+    UIButton *downloadAll = [self makeActionButtonWithTitle:@"下载全部" action:@selector(tapDownloadAll) color:[UIColor systemBlueColor]];
+    self.installAllButton = [self makeActionButtonWithTitle:@"安装全部" action:@selector(tapInstallAll) color:[UIColor systemBlueColor]];
+    self.selectAllButton = [self makeActionButtonWithTitle:@"全选" action:@selector(tapSelectAll) color:[UIColor secondaryLabelColor]];
+    UIButton *shareReady = [self makeActionButtonWithTitle:@"分享已下载" action:@selector(tapShareReady) color:[UIColor secondaryLabelColor]];
+    self.clearSelectedButton = [self makeActionButtonWithTitle:@"删除所选" action:@selector(tapClearSelected) color:[UIColor systemRedColor]];
+
+    [primaryRow addArrangedSubview:downloadAll];
+    [primaryRow addArrangedSubview:self.installAllButton];
+    [secondaryRow addArrangedSubview:self.selectAllButton];
+    [secondaryRow addArrangedSubview:shareReady];
+    [secondaryRow addArrangedSubview:self.clearSelectedButton];
+
+    UIStackView *actionStack = [[UIStackView alloc] initWithArrangedSubviews:@[primaryRow, secondaryRow]];
+    actionStack.axis = UILayoutConstraintAxisVertical;
+    actionStack.spacing = 10;
+    actionStack.distribution = UIStackViewDistributionFillEqually;
+    actionStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [actionBar addSubview:actionStack];
+
+    self.batchProgressBar = [[UIView alloc] init];
+    self.batchProgressBar.hidden = YES;
+    self.batchProgressBar.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.diagnosticLabel = [[UILabel alloc] init];
+    self.diagnosticLabel.font = [UIFont systemFontOfSize:12];
+    self.diagnosticLabel.textColor = [UIColor secondaryLabelColor];
+    self.diagnosticLabel.textAlignment = NSTextAlignmentCenter;
+    self.diagnosticLabel.numberOfLines = 0;
+    self.diagnosticLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [self.view addSubview:self.batchProgressBar];
+    [self.view addSubview:self.diagnosticLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [actionBar.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
+        [actionBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14],
+        [actionBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14],
+        [actionBar.heightAnchor constraintEqualToConstant:100],
+        [actionStack.topAnchor constraintEqualToAnchor:actionBar.topAnchor],
+        [actionStack.leadingAnchor constraintEqualToAnchor:actionBar.leadingAnchor],
+        [actionStack.trailingAnchor constraintEqualToAnchor:actionBar.trailingAnchor],
+        [actionStack.bottomAnchor constraintEqualToAnchor:actionBar.bottomAnchor],
+        [self.batchProgressBar.topAnchor constraintEqualToAnchor:actionBar.bottomAnchor constant:8],
+        [self.batchProgressBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14],
+        [self.batchProgressBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14],
+        [self.diagnosticLabel.topAnchor constraintEqualToAnchor:self.batchProgressBar.bottomAnchor constant:8],
+        [self.diagnosticLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
+        [self.diagnosticLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
+        [self.tableView.topAnchor constraintEqualToAnchor:self.diagnosticLabel.bottomAnchor constant:8],
+        [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor]
+    ]];
+}
+
+- (UIStackView *)actionRow {
+    UIStackView *row = [[UIStackView alloc] init];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 10;
+    row.distribution = UIStackViewDistributionFillEqually;
+    row.alignment = UIStackViewAlignmentFill;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    return row;
+}
+
+- (UIButton *)makeActionButtonWithTitle:(NSString *)title action:(SEL)action color:(UIColor *)color {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:title forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    [button setTitleColor:color forState:UIControlStateNormal];
+    button.backgroundColor = [color colorWithAlphaComponent:0.12];
+    button.layer.cornerRadius = 10;
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    [button.heightAnchor constraintEqualToConstant:44].active = YES;
+    return button;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reloadExportApps];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf reloadExportApps];
+    });
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self reloadExportApps];
+}
+
+- (void)reloadExportApps {
+    NSArray<LCSGSourceRepo *> *repos = [LCSGSourceManager shared].repos;
+    NSMutableArray<LCSGAppItem *> *allRepoApps = [NSMutableArray array];
+    for (LCSGSourceRepo *repo in repos) [allRepoApps addObjectsFromArray:repo.apps ?: @[]];
+    NSArray<LCSGAppItem *> *pendingUpdateApps = [[LCSGUpdateTracker shared] pendingAppsFromRepos:repos];
+    NSUInteger repoAppCount = allRepoApps.count;
+
+    NSMutableArray<LCSGAppItem *> *baseApps = [NSMutableArray array];
+    if (self.initialApps.count > 0) [baseApps addObjectsFromArray:self.initialApps];
+    if (pendingUpdateApps.count > 0) [baseApps addObjectsFromArray:pendingUpdateApps];
+    if (allRepoApps.count > 0) [baseApps addObjectsFromArray:allRepoApps];
+
+    NSMutableArray<LCSGAppItem *> *exportApps = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
+    for (LCSGAppItem *app in baseApps) {
+        NSString *key = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
+        if (key.length > 0) {
+            if ([seenKeys containsObject:key]) continue;
+            [seenKeys addObject:key];
+        }
+        [exportApps addObject:app];
+    }
+    for (LCSGAppItem *app in [[LCSGExporter shared] readyAppItemsFromExportedIPAs]) {
+        NSString *key = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
+        if (key.length > 0 && ![seenKeys containsObject:key]) {
+            [seenKeys addObject:key];
+            [exportApps addObject:app];
+        }
+    }
+    if (exportApps.count == 0 && self.initialApps.count > 0) {
+        [exportApps addObjectsFromArray:self.initialApps];
+    }
+    [[LCSGExporter shared] restoreReadyStateForApps:exportApps];
+    self.apps = exportApps;
+    [self.selectedRows removeAllIndexes];
+    self.pendingInstallURLs = [self loadPendingInstallURLs];
+    self.diagnosticLabel.text = [NSString stringWithFormat:@"传入 %lu · 导出 %lu · 源 %lu",
+                                 (unsigned long)self.initialApps.count,
+                                 (unsigned long)self.apps.count,
+                                 (unsigned long)repoAppCount];
+    self.diagnosticLabel.hidden = NO;
+    [self updateInstallButtonTitle];
+    [self.tableView reloadData];
+
+    if (self.pendingInstallURLs.count > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self installNextPending];
+        });
+    }
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)self.apps.count;
+}
+
+- (UIContextualAction *)deleteExportActionForRowAtIndexPath:(NSIndexPath *)indexPath {
+    LCSGAppItem *app = self.apps[(NSUInteger)indexPath.row];
+    UIContextualAction *action = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
+                                                                          title:@"删除"
+                                                                        handler:^(UIContextualAction * _Nonnull contextualAction, UIView * _Nonnull sourceView, void (^ _Nonnull completionHandler)(BOOL)) {
+        [[LCSGExporter shared] deleteSavedFileForApp:app];
+        NSMutableArray *apps = [NSMutableArray arrayWithArray:self.apps];
+        [apps removeObjectAtIndex:indexPath.row];
+        self.apps = apps;
+        [self.tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+        completionHandler(YES);
+    }];
+    action.backgroundColor = [UIColor systemRedColor];
+    return action;
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return [UISwipeActionsConfiguration configurationWithActions:@[[self deleteExportActionForRowAtIndexPath:indexPath]]];
+}
+
+- (UIContextualAction *)shareExportActionForRowAtIndexPath:(NSIndexPath *)indexPath {
+    LCSGAppItem *app = self.apps[(NSUInteger)indexPath.row];
+    UIContextualAction *action = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
+                                                                          title:@"分享"
+                                                                        handler:^(UIContextualAction * _Nonnull contextualAction, UIView * _Nonnull sourceView, void (^ _Nonnull completionHandler)(BOOL)) {
+        NSURL *fileURL = [[LCSGExporter shared] savedFileURLForApp:app];
+        if (!fileURL) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"IPA 文件不存在" message:@"请先下载这个 App 的 IPA，再进行分享。" preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+            completionHandler(YES);
+            return;
+        }
+
+        UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[fileURL] applicationActivities:nil];
+        activity.popoverPresentationController.sourceView = self.tableView;
+        activity.popoverPresentationController.sourceRect = self.tableView.bounds;
+        [self presentViewController:activity animated:YES completion:^{
+            completionHandler(YES);
+        }];
+    }];
+    action.backgroundColor = [UIColor systemBlueColor];
+    return action;
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return [UISwipeActionsConfiguration configurationWithActions:@[[self shareExportActionForRowAtIndexPath:indexPath]]];
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if ([self.selectedRows containsIndex:indexPath.row]) {
+        [self.selectedRows removeIndex:indexPath.row];
+    } else {
+        [self.selectedRows addIndex:indexPath.row];
+    }
+    [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *cellIdentifier = @"ExportCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellIdentifier];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cellIdentifier];
+    }
+
+    LCSGAppItem *app = self.apps[(NSUInteger)indexPath.row];
+    NSString *appTitle = app.name.length > 0 ? app.name : app.bundleIdentifier;
+    BOOL selected = [self.selectedRows containsIndex:indexPath.row];
+    cell.textLabel.text = selected ? [@"✓ " stringByAppendingString:appTitle] : appTitle;
+    NSMutableArray<NSString *> *rowParts = [NSMutableArray array];
+    if (app.installedVersion.length > 0) {
+        [rowParts addObject:[NSString stringWithFormat:@"v%@", app.installedVersion]];
+        [rowParts addObject:@"已安装"];
+    }
+    if (app.version.length > 0) {
+        [rowParts addObject:[NSString stringWithFormat:@"可更新 v%@", app.version]];
+    }
+    NSString *exportDetail = [[LCSGExporter shared] detailTextForApp:app];
+    if (exportDetail.length > 0) [rowParts addObject:exportDetail];
+    cell.detailTextLabel.text = [rowParts componentsJoinedByString:@" · "];
+    cell.accessoryView = nil;
+
+    for (UIView *subview in cell.contentView.subviews) {
+        if (subview.tag >= 1000) [subview removeFromSuperview];
+    }
+
+    NSURL *savedFileURL = [[LCSGExporter shared] savedFileURLForApp:app];
+    LCSGExportState state = savedFileURL ? LCSGExportStateReady : [[LCSGExporter shared] stateForApp:app];
+    if (state == LCSGExportStateDownloading) {
+        double progress = [[LCSGExporter shared] progressForApp:app];
+        cell.detailTextLabel.text = [cell.detailTextLabel.text stringByAppendingFormat:@" · %.0f%%", progress * 100.0];
+        UIProgressView *progressView = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+        progressView.tag = 1001;
+        progressView.progress = progress;
+        [cell.contentView addSubview:progressView];
+        [NSLayoutConstraint activateConstraints:@[
+            [progressView.leadingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.leadingAnchor],
+            [progressView.trailingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.trailingAnchor],
+            [progressView.topAnchor constraintEqualToAnchor:cell.detailTextLabel.bottomAnchor constant:5],
+            [progressView.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-6],
+            [progressView.heightAnchor constraintEqualToConstant:3]
+        ]];
+    }
+
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.tag = indexPath.row;
+    button.frame = CGRectMake(0, 0, 64, 32);
+
+    if (state == LCSGExportStateReady) {
+        UIButton *installButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        installButton.tag = indexPath.row;
+        [installButton setTitle:@"安装" forState:UIControlStateNormal];
+        [installButton addTarget:self action:@selector(tapInstallReady:) forControlEvents:UIControlEventTouchUpInside];
+
+        UIButton *shareButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        shareButton.tag = indexPath.row;
+        [shareButton setTitle:@"分享" forState:UIControlStateNormal];
+        [shareButton addTarget:self action:@selector(tapShareApp:) forControlEvents:UIControlEventTouchUpInside];
+
+        UIStackView *actionStack = [[UIStackView alloc] initWithArrangedSubviews:@[installButton, shareButton]];
+        actionStack.axis = UILayoutConstraintAxisHorizontal;
+        actionStack.spacing = 10.0;
+        actionStack.frame = CGRectMake(0, 0, 128, 32);
+        cell.accessoryView = actionStack;
+    } else {
+        BOOL downloading = (state == LCSGExportStateDownloading);
+        [button setTitle:downloading ? @"下载中" : @"下载" forState:UIControlStateNormal];
+        [button addTarget:self action:@selector(tapDownloadApp:) forControlEvents:UIControlEventTouchUpInside];
+        button.enabled = !downloading;
+        cell.accessoryView = button;
+    }
+    return cell;
+}
+
+- (void)tapDownloadApp:(UIButton *)sender {
+    [self startDownloadApp:self.apps[(NSUInteger)sender.tag]];
+}
+
+- (void)startDownloadApp:(LCSGAppItem *)app {
+    self.progressAlert = [UIAlertController alertControllerWithTitle:@"正在下载 IPA"
+                                                             message:[NSString stringWithFormat:@"%@\n0%%", app.name ?: @""]
+                                                      preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [self.progressAlert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction * _Nonnull action) {
+        [[LCSGExporter shared] cancelDownloadApp:app];
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:self.progressAlert animated:YES completion:nil];
+
+    [[LCSGExporter shared] downloadApp:app progress:^(double progress, long long bytesWritten, long long expectedBytes) {
+        NSString *status = expectedBytes > 0 ? [NSString stringWithFormat:@"%.0f%%", progress * 100.0] : LCSGFormatByteSize(bytesWritten);
+        weakSelf.progressAlert.message = [NSString stringWithFormat:@"%@\n%@", app.name ?: @"", status];
+    } completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf.progressAlert dismissViewControllerAnimated:YES completion:^{
+                [weakSelf.tableView reloadData];
+                [weakSelf promptInstallApp:app];
+            }];
+        });
+    }];
+}
+
+- (void)tapInstallReady:(UIButton *)sender {
+    [self promptInstallApp:self.apps[(NSUInteger)sender.tag]];
+}
+
+- (void)promptInstallApp:(LCSGAppItem *)app {
+    NSURL *fileURL = [[LCSGExporter shared] savedFileURLForApp:app];
+    if (!fileURL) return;
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"IPA 已下载"
+                                                                 message:[NSString stringWithFormat:@"是否现在安装 %@？", app.name ?: app.bundleIdentifier ?: @""]
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"安装" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        [self openInstallURLForFileURL:fileURL];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"稍后" style:UIAlertActionStyleCancel handler:nil]];
+    [[self topmostViewController] presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)openInstallURLForFileURL:(NSURL *)fileURL {
+    NSURLComponents *components = [NSURLComponents componentsWithString:@"livecontainer://install"];
+    components.queryItems = @[[NSURLQueryItem queryItemWithName:@"url" value:fileURL.absoluteString]];
+    NSURL *installURL = components.URL;
+    if (installURL) {
+        [[UIApplication sharedApplication] openURL:installURL options:@{} completionHandler:nil];
+    }
+}
+
+- (NSArray *)fileURLsFromReadyApps:(NSArray *)apps {
+    NSMutableArray *fileURLs = [NSMutableArray array];
+    for (LCSGAppItem *app in apps) {
+        NSURL *fileURL = [[LCSGExporter shared] savedFileURLForApp:app];
+        if (fileURL) [fileURLs addObject:fileURL];
+    }
+    return fileURLs;
+}
+
+- (void)savePendingInstallURLs {
+    NSMutableArray *paths = [NSMutableArray array];
+    for (NSURL *fileURL in self.pendingInstallURLs) {
+        if (fileURL.path) [paths addObject:fileURL.path];
+    }
+    LCSGSetPendingInstallPaths(paths);
+}
+
+- (NSArray *)loadPendingInstallURLs {
+    NSArray *paths = [[NSUserDefaults standardUserDefaults] arrayForKey:kLCSGPendingInstallKey] ?: @[];
+    NSMutableArray *fileURLs = [NSMutableArray array];
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    for (NSString *path in paths) {
+        NSURL *fileURL = [NSURL fileURLWithPath:path];
+        if ([fileManager fileExistsAtPath:fileURL.path]) [fileURLs addObject:fileURL];
+    }
+    return fileURLs;
+}
+
+- (void)updateInstallButtonTitle {
+    NSString *installTitle = LCSGPendingInstallPaths().count > 0 ? @"继续安装" : @"安装全部";
+    [self.installAllButton setTitle:installTitle forState:UIControlStateNormal];
+}
+
+- (void)tapInstallAll {
+    NSArray *readyApps = [[LCSGExporter shared] readyAppsFromApps:self.apps];
+    NSArray *fileURLs = [self fileURLsFromReadyApps:readyApps];
+    if (fileURLs.count == 0) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"暂无已下载 IPA" message:@"请先下载可更新 App 的 IPA。" preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"一键安装"
+                                                                 message:[NSString stringWithFormat:@"将按顺序安装 %lu 个已下载 IPA。LiveContainer 会逐个打开安装流程，是否继续？", (unsigned long)fileURLs.count]
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"继续" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        self.pendingInstallURLs = fileURLs;
+        [self savePendingInstallURLs];
+        [self openInstallURLForFileURL:fileURLs.firstObject];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"稍后" style:UIAlertActionStyleCancel handler:nil]];
+    [[self topmostViewController] presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)installNextPending {
+    NSArray<NSString *> *paths = LCSGPendingInstallPaths();
+    if (paths.count == 0) {
+        [self updateInstallButtonTitle];
+        return;
+    }
+
+    NSMutableArray<NSString *> *remaining = [NSMutableArray arrayWithArray:paths];
+    NSString *path = remaining.firstObject;
+    if (remaining.count > 1) {
+        [remaining removeObjectAtIndex:0];
+        LCSGSetPendingInstallPaths(remaining);
+        path = remaining.firstObject;
+    } else {
+        LCSGSetPendingInstallPaths(@[]);
+    }
+
+    NSURL *fileURL = [NSURL fileURLWithPath:path];
+    [self openInstallURLForFileURL:fileURL];
+    [self updateInstallButtonTitle];
+}
+
+- (UIViewController *)topmostViewController {
+    UIViewController *viewController = self;
+    while (viewController.presentedViewController) viewController = viewController.presentedViewController;
+    return viewController;
+}
+
+- (void)tapShareApp:(UIButton *)sender {
+    LCSGAppItem *app = self.apps[(NSUInteger)sender.tag];
+    NSURL *fileURL = [[LCSGExporter shared] savedFileURLForApp:app];
+    if (!fileURL) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"IPA 文件不存在" message:@"请重新下载这个 App 的 IPA。" preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+
+    UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[fileURL] applicationActivities:nil];
+    activity.popoverPresentationController.sourceView = sender;
+    [[self topmostViewController] presentViewController:activity animated:YES completion:nil];
+}
+
+- (void)tapSelectAll {
+    [self.selectedRows removeAllIndexes];
+    [self.selectedRows addIndexesInRange:NSMakeRange(0, self.apps.count)];
+    [self.tableView reloadData];
+}
+
+- (void)tapClearSelected {
+    if (self.selectedRows.count == 0) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"未选择项目" message:@"请先勾选要删除的 App。" preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+
+    NSMutableArray<LCSGAppItem *> *selectedApps = [NSMutableArray array];
+    [self.selectedRows enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL * _Nonnull stop) {
+        [selectedApps addObject:self.apps[idx]];
+    }];
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"删除所选 IPA"
+                                                                 message:[NSString stringWithFormat:@"将删除 %lu 个已下载 IPA 的本地文件，是否继续？", (unsigned long)selectedApps.count]
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+        for (LCSGAppItem *app in selectedApps) {
+            [[LCSGExporter shared] deleteSavedFileForApp:app];
+        }
+        NSMutableArray<LCSGAppItem *> *remaining = [NSMutableArray arrayWithArray:self.apps];
+        [remaining removeObjectsInArray:selectedApps];
+        self.apps = remaining;
+        [self.selectedRows removeAllIndexes];
+        [self.tableView reloadData];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)tapDownloadAll {
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<LCSGAppItem *> *pendingApps = [NSMutableArray array];
+    for (LCSGAppItem *app in self.apps) {
+        if (![[LCSGExporter shared] savedFileURLForApp:app]) [pendingApps addObject:app];
+    }
+
+    if (pendingApps.count == 0) {
+        UIViewController *presenter = [self topmostViewController];
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"下载完成" message:@"所有 IPA 都已经下载到本地。" preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [presenter presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+
+    NSUInteger total = pendingApps.count;
+    NSMutableArray<NSString *> *failures = [NSMutableArray array];
+    __block NSUInteger remaining = total;
+
+    for (LCSGAppItem *app in pendingApps) {
+        [[LCSGExporter shared] downloadApp:app progress:^(double progress, long long bytesWritten, long long expectedBytes) {
+            [weakSelf.tableView reloadData];
+        } completion:^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LCSGExportState state = [[LCSGExporter shared] stateForApp:app];
+                if (state == LCSGExportStateFailed) {
+                    NSString *reason = [[LCSGExporter shared] errorForApp:app] ?: @"下载失败";
+                    [failures addObject:[NSString stringWithFormat:@"%@：%@", app.name ?: app.bundleIdentifier ?: @"未命名", reason]];
+                }
+                remaining--;
+                [weakSelf.tableView reloadData];
+
+                if (remaining == 0) {
+                    if (failures.count == 0) return;
+                    UIAlertController *failureAlert = [UIAlertController alertControllerWithTitle:@"部分 IPA 下载失败"
+                                                                                         message:[failures componentsJoinedByString:@"\n"]
+                                                                                      preferredStyle:UIAlertControllerStyleAlert];
+                    [failureAlert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                    [[weakSelf topmostViewController] presentViewController:failureAlert animated:YES completion:nil];
+                }
+            });
+        }];
+    }
+}
+
+- (void)tapShareReady {
+    NSArray<NSURL *> *files = [[LCSGExporter shared] readyFileURLsForApps:self.apps];
+    if (files.count == 0) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"暂无已下载 IPA" message:@"请先下载可更新 App 的 IPA。" preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+
+    UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:files applicationActivities:nil];
+    activity.popoverPresentationController.sourceView = self.installAllButton;
+    activity.popoverPresentationController.sourceRect = self.installAllButton.bounds;
+    [[self topmostViewController] presentViewController:activity animated:YES completion:nil];
+}
+
+@end
+
 #pragma mark - Main Overlay Controller
 
 @interface LCSGOverlayViewController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UISearchBarDelegate>
@@ -1281,6 +2782,7 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, strong) UIButton *refreshButton;
 @property (nonatomic, strong) UIButton *modeButton;
 @property (nonatomic, strong) UIButton *settingsButton;
+@property (nonatomic, strong) UIButton *exportButton;
 @property (nonatomic, strong) UISearchBar *searchBar;
 @property (nonatomic, strong) UICollectionView *pillCollectionView;
 @property (nonatomic, strong) NSLayoutConstraint *pillHeightConstraint;
@@ -1356,11 +2858,17 @@ static void LCSGLog(NSString *fmt, ...) {
     [_settingsButton addTarget:self action:@selector(tapSettings) forControlEvents:UIControlEventTouchUpInside];
     _settingsButton.translatesAutoresizingMaskIntoConstraints = NO;
 
+    _exportButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_exportButton setImage:[UIImage systemImageNamed:@"square.and.arrow.up"] forState:UIControlStateNormal];
+    [_exportButton addTarget:self action:@selector(tapExport) forControlEvents:UIControlEventTouchUpInside];
+    _exportButton.translatesAutoresizingMaskIntoConstraints = NO;
+
     [_topBar addSubview:_backButton];
     [_topBar addSubview:_titleLabel];
     [_topBar addSubview:_refreshButton];
     [_topBar addSubview:_modeButton];
     [_topBar addSubview:_settingsButton];
+    [_topBar addSubview:_exportButton];
 
     // Search Bar
     _searchBar = [[UISearchBar alloc] init];
@@ -1422,8 +2930,8 @@ static void LCSGLog(NSString *fmt, ...) {
 
     [NSLayoutConstraint activateConstraints:@[
         [_topBar.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:4],
-        [_topBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14],
-        [_topBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14],
+        [_topBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12],
+        [_topBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12],
         [_topBar.heightAnchor constraintEqualToConstant:40],
 
         [_backButton.leadingAnchor constraintEqualToAnchor:_topBar.leadingAnchor],
@@ -1440,6 +2948,10 @@ static void LCSGLog(NSString *fmt, ...) {
         [_modeButton.trailingAnchor constraintEqualToAnchor:_settingsButton.leadingAnchor constant:-6],
         [_modeButton.centerYAnchor constraintEqualToAnchor:_topBar.centerYAnchor],
         [_modeButton.widthAnchor constraintEqualToConstant:34],
+
+        [_exportButton.trailingAnchor constraintEqualToAnchor:_refreshButton.leadingAnchor constant:-6],
+        [_exportButton.centerYAnchor constraintEqualToAnchor:_topBar.centerYAnchor],
+        [_exportButton.widthAnchor constraintEqualToConstant:34],
 
         [_refreshButton.trailingAnchor constraintEqualToAnchor:_modeButton.leadingAnchor constant:-6],
         [_refreshButton.centerYAnchor constraintEqualToAnchor:_topBar.centerYAnchor],
@@ -1503,12 +3015,14 @@ static void LCSGLog(NSString *fmt, ...) {
     if (self.navMode == LCSGNavModeTwoLevel && self.activeRepo != nil) {
         [result addObjectsFromArray:self.activeRepo.apps ?: @[]];
     } else if (self.navMode == LCSGNavModeFlat) {
-        if (self.selectedPillIndex <= 0 || (NSUInteger)(self.selectedPillIndex - 1) >= repos.count) {
+        if (self.selectedPillIndex == 1) {
+            [result addObjectsFromArray:[[LCSGUpdateTracker shared] pendingAppsFromRepos:repos]];
+        } else if (self.selectedPillIndex <= 0 || (NSUInteger)(self.selectedPillIndex - 2) >= repos.count) {
             for (LCSGSourceRepo *r in repos) {
                 [result addObjectsFromArray:r.apps ?: @[]];
             }
         } else {
-            LCSGSourceRepo *r = repos[(NSUInteger)(self.selectedPillIndex - 1)];
+            LCSGSourceRepo *r = repos[(NSUInteger)(self.selectedPillIndex - 2)];
             [result addObjectsFromArray:r.apps ?: @[]];
         }
     } else if (self.searchQuery.length > 0) {
@@ -1589,6 +3103,15 @@ static void LCSGLog(NSString *fmt, ...) {
     [_mainCollectionView reloadData];
 }
 
+- (void)tapExport {
+    NSArray<LCSGAppItem *> *exportSnapshot = [self.displayedApps copy] ?: @[];
+    LCSGExportViewController *exportVC = [[LCSGExportViewController alloc] init];
+    exportVC.initialApps = exportSnapshot;
+    exportVC.apps = exportSnapshot;
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:exportVC];
+    [self presentViewController:navigation animated:YES completion:nil];
+}
+
 - (void)tapSettings {
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"源视图设置 (LCSourceGrid)"
                                                                    message:@"支持一级平铺与两级进入自由切换，全量展示无截断"
@@ -1637,6 +3160,11 @@ static void LCSGLog(NSString *fmt, ...) {
         }]];
         [dAlert addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
         [self presentViewController:dAlert animated:YES completion:nil];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"清除全部更新标记" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [[LCSGUpdateTracker shared] clearAllPending];
+        [self rebuildDisplayedApps];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -1766,7 +3294,7 @@ static void LCSGLog(NSString *fmt, ...) {
 
 - (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {
     if (collectionView == _pillCollectionView) {
-        return (NSInteger)[LCSGSourceManager shared].repos.count + 1;
+        return (NSInteger)[LCSGSourceManager shared].repos.count + 2;
     }
     if ([self isShowingSourceList]) {
         return (NSInteger)[LCSGSourceManager shared].repos.count;
@@ -1782,8 +3310,12 @@ static void LCSGLog(NSString *fmt, ...) {
             for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) total += r.apps.count;
             [cell configureWithTitle:[NSString stringWithFormat:@"全部 (%lu)", (unsigned long)total] selected:(self.selectedPillIndex == 0)];
             cell.onLongPress = nil; // [PATCH] “全部”胶囊不可删除
+        } else if (indexPath.item == 1) {
+            NSInteger pending = [[LCSGUpdateTracker shared] globalPendingCount];
+            [cell configureWithTitle:[NSString stringWithFormat:@"更新 (%ld)", (long)pending] selected:(self.selectedPillIndex == 1)];
+            cell.onLongPress = nil;
         } else {
-            LCSGSourceRepo *repo = [LCSGSourceManager shared].repos[(NSUInteger)(indexPath.item - 1)];
+            LCSGSourceRepo *repo = [LCSGSourceManager shared].repos[(NSUInteger)(indexPath.item - 2)];
             NSString *t = [NSString stringWithFormat:@"%@ (%lu)", repo.name, (unsigned long)repo.apps.count];
             [cell configureWithTitle:t selected:(self.selectedPillIndex == indexPath.item)];
             // [PATCH] 长按胶囊删除自定义源（非自定义源不弹窗）
@@ -1836,8 +3368,11 @@ static void LCSGLog(NSString *fmt, ...) {
             NSUInteger total = 0;
             for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) total += r.apps.count;
             title = [NSString stringWithFormat:@"全部 (%lu)", (unsigned long)total];
+        } else if (indexPath.item == 1) {
+            NSInteger pending = [[LCSGUpdateTracker shared] globalPendingCount];
+            title = [NSString stringWithFormat:@"更新 (%ld)", (long)pending];
         } else {
-            LCSGSourceRepo *repo = [LCSGSourceManager shared].repos[(NSUInteger)(indexPath.item - 1)];
+            LCSGSourceRepo *repo = [LCSGSourceManager shared].repos[(NSUInteger)(indexPath.item - 2)];
             title = [NSString stringWithFormat:@"%@ (%lu)", repo.name, (unsigned long)repo.apps.count];
         }
         CGSize textSize = [title sizeWithAttributes:@{NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]}];
@@ -1894,6 +3429,7 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, weak) UITabBarController *tabBarController;
 @property (nonatomic, strong) LCSGOverlayViewController *overlayVC;
 @property (nonatomic, strong) UIButton *floatingToggleButton;
+@property (nonatomic, strong) UIButton *continueInstallButton;
 @property (nonatomic, assign) BOOL overlayActive;
 + (instancetype)shared;
 - (void)start;
@@ -1952,6 +3488,37 @@ static void LCSGLog(NSString *fmt, ...) {
     return nil;
 }
 
+- (BOOL)isSideStoreViewController:(UIViewController *)viewController {
+    if (!viewController) return NO;
+    NSString *className = NSStringFromClass(viewController.class);
+    NSArray<NSString *> *markers = @[@"SideStore", @"AltStore", @"SourcesViewController", @"BrowseViewController", @"FeaturedViewController"];
+    for (NSString *marker in markers) {
+        if ([className containsString:marker]) return YES;
+    }
+    for (UIViewController *child in viewController.childViewControllers) {
+        if ([self isSideStoreViewController:child]) return YES;
+    }
+    return NO;
+}
+
+- (BOOL)isSideStoreTabBarController:(UITabBarController *)tabBarController {
+    NSString *className = NSStringFromClass(tabBarController.class);
+    if ([className containsString:@"SideStore"] || [className containsString:@"AltStore"]) return YES;
+    return [self isSideStoreViewController:tabBarController.selectedViewController];
+}
+
+- (BOOL)runningInsideBuiltinSideStore {
+    if ([NSUserDefaults respondsToSelector:@selector(isSideStore)] && [NSUserDefaults isSideStore]) {
+        return YES;
+    }
+    NSString *mainBundlePath = NSBundle.mainBundle.bundlePath ?: @"";
+    if ([mainBundlePath containsString:@"SideStoreApp.framework"]) return YES;
+    for (NSBundle *framework in NSBundle.allFrameworks) {
+        if ([framework.bundlePath containsString:@"SideStoreApp.framework"]) return YES;
+    }
+    return NO;
+}
+
 - (BOOL)isOnSourcesTab:(UITabBarController *)tbc {
     if (!tbc) return NO;
     NSString *title = (tbc.tabBar.selectedItem.title ?: tbc.selectedViewController.tabBarItem.title ?: @"").lowercaseString;
@@ -1993,6 +3560,67 @@ static void LCSGLog(NSString *fmt, ...) {
     NSString *iconName = self.overlayActive ? @"list.bullet" : @"square.grid.2x2.fill";
     [self.floatingToggleButton setImage:[UIImage systemImageNamed:iconName] forState:UIControlStateNormal];
     [window bringSubviewToFront:self.floatingToggleButton];
+}
+
+- (void)continueInstallNext {
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithArray:LCSGPendingInstallPaths()];
+    if (paths.count == 0) return;
+
+    NSString *path = paths.firstObject;
+    if (paths.count > 1) {
+        [paths removeObjectAtIndex:0];
+        LCSGSetPendingInstallPaths(paths);
+        path = paths.firstObject;
+    } else {
+        LCSGSetPendingInstallPaths(@[]);
+    }
+
+    NSURL *fileURL = [NSURL fileURLWithPath:path];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:fileURL.path]) {
+        NSURLComponents *components = [NSURLComponents componentsWithString:@"livecontainer://install"];
+        components.queryItems = @[[NSURLQueryItem queryItemWithName:@"url" value:fileURL.absoluteString]];
+        NSURL *installURL = components.URL;
+        if (installURL) {
+            [[UIApplication sharedApplication] openURL:installURL options:@{} completionHandler:nil];
+        }
+    }
+}
+
+- (void)ensureContinueInstallButtonInWindow:(UIWindow *)window {
+    if (!window) return;
+    if (!self.continueInstallButton) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.backgroundColor = [UIColor systemGreenColor];
+        btn.tintColor = [UIColor whiteColor];
+        [btn setTitle:@"继续安装" forState:UIControlStateNormal];
+        [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        btn.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
+        btn.layer.cornerRadius = 22;
+        btn.layer.shadowColor = [UIColor blackColor].CGColor;
+        btn.layer.shadowOpacity = 0.25;
+        btn.layer.shadowOffset = CGSizeMake(0, 3);
+        btn.layer.shadowRadius = 6;
+        [btn addTarget:self action:@selector(continueInstallNext) forControlEvents:UIControlEventTouchUpInside];
+        btn.translatesAutoresizingMaskIntoConstraints = NO;
+        self.continueInstallButton = btn;
+    }
+
+    if (self.continueInstallButton.superview != window) {
+        [self.continueInstallButton removeFromSuperview];
+        [window addSubview:self.continueInstallButton];
+        [NSLayoutConstraint activateConstraints:@[
+            [self.continueInstallButton.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor constant:-18],
+            [self.continueInstallButton.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-128],
+            [self.continueInstallButton.heightAnchor constraintEqualToConstant:44]
+        ]];
+    }
+
+    NSUInteger pendingCount = LCSGPendingInstallPaths().count;
+    NSString *title = pendingCount > 1 ? [NSString stringWithFormat:@"继续安装 · %lu", (unsigned long)pendingCount] : @"继续安装";
+    [self.continueInstallButton setTitle:title forState:UIControlStateNormal];
+    self.continueInstallButton.hidden = (pendingCount == 0);
+    [window bringSubviewToFront:self.continueInstallButton];
 }
 
 - (void)mountOverlayOnTabBarController:(UITabBarController *)tbc {
@@ -2046,11 +3674,14 @@ static void LCSGLog(NSString *fmt, ...) {
     }
     if (!tbc) return;
 
-    BOOL onSources = [self isOnSourcesTab:tbc];
+    BOOL sideStore = [self runningInsideBuiltinSideStore] || [self isSideStoreTabBarController:tbc];
+    BOOL onSources = !sideStore && [self isOnSourcesTab:tbc];
     BOOL hasModal = (tbc.presentedViewController != nil || self.overlayVC.presentedViewController != nil);
 
     [self ensureFloatingButtonInWindow:window];
+    [self ensureContinueInstallButtonInWindow:window];
     self.floatingToggleButton.hidden = (!onSources || hasModal);
+    self.continueInstallButton.hidden = (sideStore || LCSGPendingInstallPaths().count == 0 || hasModal);
 
     if (onSources && self.overlayActive) {
         [self mountOverlayOnTabBarController:tbc];
@@ -2066,14 +3697,22 @@ static void LCSGLog(NSString *fmt, ...) {
 __attribute__((constructor))
 static void LCSGInit(void) {
     @autoreleasepool {
-        // Host gate: only run inside LiveContainer host process, never inside guest apps
+        // Host gate: only run inside LiveContainer host process, never inside guest apps or built-in SideStore
         if (!NSClassFromString(@"LCSharedUtils")) {
             return;
         }
-        NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
-        if (info[@"lcGuestAppId"] != nil) {
+        NSString *guestAppId = [NSUserDefaults lcGuestAppId];
+        if (guestAppId.length > 0) {
             return;
         }
+        if ([NSUserDefaults respondsToSelector:@selector(isSideStore)] && [NSUserDefaults isSideStore]) {
+            return;
+        }
+        NSString *mainBundlePath = NSBundle.mainBundle.bundlePath ?: @"";
+        if ([mainBundlePath containsString:@"SideStoreApp.framework"]) {
+            return;
+        }
+        NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
         LCSGLog(@"Loaded inside LiveContainer %@ (%@)",
                 info[@"CFBundleShortVersionString"] ?: @"?",
                 info[@"CFBundleVersion"] ?: @"?");
