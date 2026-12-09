@@ -460,6 +460,7 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
 - (void)removeCustomSourceURL:(NSString *)urlString;
 - (BOOL)isCustomSourceURL:(NSString *)urlString;
 - (void)installAppWithDownloadURL:(NSString *)downloadURL fromVC:(UIViewController *)vc;
+- (void)installApp:(LCSGAppItem *)app downloadURL:(NSString *)downloadURL versionString:(NSString *)versionString fromVC:(UIViewController *)vc;
 @end
 
 @interface LCSGUpdateTracker : NSObject
@@ -1577,6 +1578,39 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     }
 }
 
+- (void)installApp:(LCSGAppItem *)app downloadURL:(NSString *)downloadURL versionString:(NSString *)versionString fromVC:(UIViewController *)vc {
+    if (!app) return;
+
+    NSString *targetURL = downloadURL.length > 0 ? downloadURL : app.downloadURL;
+    LCSGAppItem *installApp = app;
+    if (downloadURL.length > 0 && ![downloadURL isEqualToString:app.downloadURL]) {
+        installApp = [[LCSGAppItem alloc] init];
+        installApp.name = app.name;
+        installApp.bundleIdentifier = app.bundleIdentifier;
+        installApp.developerName = app.developerName;
+        installApp.sourceName = app.sourceName;
+        installApp.sourceURL = app.sourceURL;
+        installApp.version = versionString.length > 0 ? versionString : app.version;
+        installApp.downloadURL = downloadURL;
+    }
+
+    [[LCSGExporter shared] downloadApp:installApp completion:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSURL *fileURL = [[LCSGExporter shared] savedFileURLForApp:installApp];
+            if (fileURL) {
+                NSURLComponents *components = [NSURLComponents componentsWithString:@"livecontainer://install"];
+                components.queryItems = @[[NSURLQueryItem queryItemWithName:@"url" value:fileURL.absoluteString]];
+                NSURL *installURL = components.URL;
+                if (installURL) {
+                    [[UIApplication sharedApplication] openURL:installURL options:@{} completionHandler:nil];
+                    return;
+                }
+            }
+            [self installAppWithDownloadURL:targetURL fromVC:vc];
+        });
+    }];
+}
+
 @end
 
 #pragma mark - UI Cells
@@ -2169,16 +2203,16 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 
 - (void)tapInstallLatest {
     [self dismissViewControllerAnimated:YES completion:^{
-        [[LCSGSourceManager shared] installAppWithDownloadURL:self.app.downloadURL fromVC:nil];
+        [[LCSGSourceManager shared] installApp:self.app downloadURL:nil versionString:nil fromVC:nil];
     }];
 }
 
 - (void)tapInstallVersion:(UIButton *)sender {
     NSInteger idx = sender.tag;
     if (idx >= 0 && (NSUInteger)idx < self.app.versions.count) {
-        NSString *dl = self.app.versions[(NSUInteger)idx].downloadURL;
+        LCSGAppVersion *version = self.app.versions[(NSUInteger)idx];
         [self dismissViewControllerAnimated:YES completion:^{
-            [[LCSGSourceManager shared] installAppWithDownloadURL:dl fromVC:nil];
+            [[LCSGSourceManager shared] installApp:self.app downloadURL:version.downloadURL versionString:version.version fromVC:nil];
         }];
     }
 }
@@ -2397,7 +2431,6 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         [exportApps addObject:app];
     }
     for (LCSGAppItem *app in [[LCSGExporter shared] readyAppItemsFromExportedIPAs]) {
-        if (app.installedVersion.length == 0) continue;
         if ([hiddenIdentities intersectsSet:[self hiddenIdentitiesForApp:app]]) continue;
         NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
         NSString *key = [NSString stringWithFormat:@"%@|%@", identity, app.version ?: @""];
@@ -2513,7 +2546,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
             [rowParts addObject:@"已安装"];
         }
     }
-    if (app.version.length > 0 && !versionsMatch) {
+    if (app.installedVersion.length > 0 && app.version.length > 0 && !versionsMatch) {
         [rowParts addObject:[NSString stringWithFormat:@"可更新 v%@", app.version]];
     }
     NSString *exportDetail = [[LCSGExporter shared] detailTextForApp:app];
@@ -3471,7 +3504,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         [cell configureWithApp:app];
         __weak typeof(self) weakSelf = self;
         cell.onInstallTap = ^{
-            [[LCSGSourceManager shared] installAppWithDownloadURL:app.downloadURL fromVC:weakSelf];
+            [[LCSGSourceManager shared] installApp:app downloadURL:nil versionString:nil fromVC:weakSelf];
         };
         return cell;
     } else {
