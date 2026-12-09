@@ -1,5 +1,19 @@
 # Change Log
 
+## build-48 (2026-12-09)
+
+### Export-panel diagnosis
+- Added a temporary count label shown only when the export list is empty: passed apps, final export apps, and source apps.
+- This identifies whether the passed array is empty, the merged export array is cleared, or source apps have not loaded.
+- Existing leading swipe share and trailing delete actions remain unchanged.
+
+### Build artifact
+- Release: https://github.com/pc768/LCSourceGrid/releases/tag/build-48
+- Mach-O 64-bit arm64 dynamically linked shared library.
+- Size: 346,936 bytes.
+- SHA-256: f9eafc43ca4e076c54691daad65eedb712e6c0447fec9e1fa4bea8f149320f8f
+- Source SHA-256: 8b3514e2dcf4207c4d2aa485b1a896757e359085e6c602efd92f3a9e8d158a22
+
 ## build-46 (2026-12-09)
 
 ### Export list synchronization
