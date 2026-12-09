@@ -1,5 +1,22 @@
 # Change Log
 
+## build-46 (2026-12-09)
+
+### Export list synchronization
+- The export panel keeps the apps passed from the current source or update list instead of depending on a fresh source reload.
+- The list repopulates after the panel appears; if the merged source list is empty, it falls back to the originally passed apps.
+- The export table row height and action bar layout are fixed to avoid rows collapsing or being hidden.
+
+### Swipe actions
+- The leading swipe share action remains available: downloaded IPAs open the system share sheet directly; undownloaded apps prompt a download first.
+- Delete cancels the active download, removes the matching local IPA, and clears matching pending-install queue entries.
+
+### Build artifact
+- Release: https://github.com/pc768/LCSourceGrid/releases/tag/build-46
+- Mach-O 64-bit arm64 dynamically linked shared library.
+- Size: 346,640 bytes.
+- SHA-256: 31e65a13bd9e775e923178012482d5749767635789fb9fba4a3e64a577518aaa
+
 ## build-44 (2026-12-09)
 
 ### Export list
