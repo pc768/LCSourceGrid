@@ -22,9 +22,19 @@ jobs:
       - name: Compile arm64 iOS dylib
         run: |
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          set +e
           xcrun --sdk iphoneos clang \
             -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 -fobjc-arc -O2 -Wall -dynamiclib -install_name @rpath/LCSourceGrid.dylib \
-            -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -framework UniformTypeIdentifiers -lz LCSourceGrid.m -o LCSourceGrid.dylib
+            -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -framework UniformTypeIdentifiers -lz LCSourceGrid.m -o LCSourceGrid.dylib 2>&1 | tee ci-build.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add ci-build.log
+            git commit -m "ci: record build failure log [skip ci]"
+            git push origin HEAD:main
+            exit "$status"
+          fi
           file LCSourceGrid.dylib
           ls -lh LCSourceGrid.dylib
 
