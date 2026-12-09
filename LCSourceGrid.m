@@ -2214,7 +2214,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     self.title = @"IPA 导出 · build-49";
     self.view.backgroundColor = [UIColor systemBackgroundColor];
 
-    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStylePlain];
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.rowHeight = 64;
@@ -2222,7 +2222,8 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     self.tableView.hidden = NO;
     self.tableView.alpha = 1.0;
     self.tableView.backgroundView = nil;
-    self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.tableView.backgroundColor = [UIColor systemBackgroundColor];
+    self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:self.tableView];
     self.selectedRows = [NSMutableIndexSet indexSet];
 
@@ -2280,11 +2281,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         [self.batchProgressBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14],
         [self.diagnosticLabel.topAnchor constraintEqualToAnchor:self.batchProgressBar.bottomAnchor constant:8],
         [self.diagnosticLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
-        [self.diagnosticLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
-        [self.tableView.topAnchor constraintEqualToAnchor:self.diagnosticLabel.bottomAnchor constant:8],
-        [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor]
+        [self.diagnosticLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16]
     ]];
 }
 
@@ -2375,6 +2372,10 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
             [self installNextPending];
         });
     }
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 1;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
