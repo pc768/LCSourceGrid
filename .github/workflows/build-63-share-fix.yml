@@ -1,0 +1,43 @@
+name: Build LCSourceGrid build-63.1 share fix
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - .github/workflows/build-63-share-fix.yml
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build-63 patched source
+        run: |
+          curl -L --fail -o LCSourceGrid.m 'https://aka.doubaocdn.com/s/q2rhzzOShl'
+
+      - name: Compile arm64 iOS dylib
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          set +e
+          xcrun --sdk iphoneos clang \
+            -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 -fobjc-arc -O2 -Wall -dynamiclib -install_name @rpath/LCSourceGrid.dylib \
+            -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lz LCSourceGrid.m -o LCSourceGrid.dylib 2>&1 | tee ci-build-63.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          file LCSourceGrid.dylib
+          ls -lh LCSourceGrid.dylib
+
+      - name: Publish build-63.1 release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-63.1
+          name: LCSourceGrid build-63.1 导出分享修复
+          files: LCSourceGrid.dylib
