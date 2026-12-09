@@ -2334,25 +2334,39 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     [self reloadExportApps];
 }
 
-- (NSString *)hiddenKeyForApp:(LCSGAppItem *)app {
+- (NSString *)hiddenIdentityForApp:(LCSGAppItem *)app {
     NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
-    return [NSString stringWithFormat:@"%@|%@", identity ?: @"", app.version ?: @""];
+    return identity.length > 0 ? [identity lowercaseString] : @"";
 }
 
-- (NSMutableSet<NSString *> *)hiddenExportAppKeys {
-    NSArray<NSString *> *stored = [[NSUserDefaults standardUserDefaults] arrayForKey:kLCSGHiddenExportAppsKey] ?: @[];
-    return [NSMutableSet setWithArray:stored];
+- (NSString *)hiddenExportAppsFilePath {
+    NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *directory = [documents stringByAppendingPathComponent:@"LCSourceGrid/ExportedIPAs"];
+    return [directory stringByAppendingPathComponent:@"hidden-export-apps.plist"];
+}
+
+- (NSMutableSet<NSString *> *)hiddenExportAppIdentities {
+    NSMutableSet<NSString *> *hidden = [NSMutableSet set];
+    NSArray<NSString *> *defaultsList = [[NSUserDefaults standardUserDefaults] arrayForKey:kLCSGHiddenExportAppsKey] ?: @[];
+    [hidden addObjectsFromArray:defaultsList];
+    NSArray<NSString *> *fileList = [NSArray arrayWithContentsOfFile:[self hiddenExportAppsFilePath]];
+    if (fileList) [hidden addObjectsFromArray:fileList];
+    return hidden;
 }
 
 - (void)hideExportApps:(NSArray<LCSGAppItem *> *)apps {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableArray<NSString *> *hidden = [NSMutableArray arrayWithArray:[defaults arrayForKey:kLCSGHiddenExportAppsKey] ?: @[]];
+    NSMutableSet<NSString *> *hidden = [self hiddenExportAppIdentities];
     for (LCSGAppItem *app in apps) {
-        NSString *key = [self hiddenKeyForApp:app];
-        if (key.length > 0 && ![hidden containsObject:key]) [hidden addObject:key];
+        NSString *identity = [self hiddenIdentityForApp:app];
+        if (identity.length > 0) [hidden addObject:identity];
     }
-    [defaults setObject:hidden forKey:kLCSGHiddenExportAppsKey];
+    NSArray<NSString *> *saved = [hidden allObjects];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setObject:saved forKey:kLCSGHiddenExportAppsKey];
     [defaults synchronize];
+    NSString *directory = [[self hiddenExportAppsFilePath] stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+    [saved writeToFile:[self hiddenExportAppsFilePath] atomically:YES];
 }
 
 - (void)reloadExportApps {
@@ -2368,7 +2382,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     if (pendingUpdateApps.count > 0) [baseApps addObjectsFromArray:pendingUpdateApps];
     if (allRepoApps.count > 0) [baseApps addObjectsFromArray:allRepoApps];
 
-    NSMutableSet<NSString *> *hiddenKeys = [self hiddenExportAppKeys];
+    NSMutableSet<NSString *> *hiddenIdentities = [self hiddenExportAppIdentities];
     NSMutableArray<LCSGAppItem *> *exportApps = [NSMutableArray array];
     NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
     for (LCSGAppItem *app in baseApps) {
@@ -2376,7 +2390,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         BOOL installed = app.installedVersion.length > 0 ||
             (app.bundleIdentifier.length > 0 && installedVersions[app.bundleIdentifier] != nil);
         if (!installed) continue;
-        if ([hiddenKeys containsObject:[self hiddenKeyForApp:app]]) continue;
+        if ([hiddenIdentities containsObject:[self hiddenIdentityForApp:app]]) continue;
         NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
         NSString *key = [NSString stringWithFormat:@"%@|%@", identity, app.version ?: @""];
         if (key.length > 0) {
@@ -2387,7 +2401,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     }
     for (LCSGAppItem *app in [[LCSGExporter shared] readyAppItemsFromExportedIPAs]) {
         if (app.installedVersion.length == 0) continue;
-        if ([hiddenKeys containsObject:[self hiddenKeyForApp:app]]) continue;
+        if ([hiddenIdentities containsObject:[self hiddenIdentityForApp:app]]) continue;
         NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
         NSString *key = [NSString stringWithFormat:@"%@|%@", identity, app.version ?: @""];
         if (key.length > 0 && ![seenKeys containsObject:key]) {
@@ -2396,7 +2410,9 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         }
     }
     if (exportApps.count == 0 && self.initialApps.count > 0) {
-        [exportApps addObjectsFromArray:self.initialApps];
+        for (LCSGAppItem *app in self.initialApps) {
+            if (![hiddenIdentities containsObject:[self hiddenIdentityForApp:app]]) [exportApps addObject:app];
+        }
     }
     [[LCSGExporter shared] restoreReadyStateForApps:exportApps];
     self.apps = exportApps;
