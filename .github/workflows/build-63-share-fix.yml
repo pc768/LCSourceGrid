@@ -1,4 +1,4 @@
-name: Build LCSourceGrid build-63.2 share fix
+name: Build LCSourceGrid build-63.3 share fix
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ jobs:
 
       - name: Download build-63 patched source
         run: |
-          curl -L --fail -o LCSourceGrid.m 'https://aka.doubaocdn.com/s/zCFKeO1IXB'
+          curl -L --fail -o LCSourceGrid.m 'https://aka.doubaocdn.com/s/ACxhrBZHSi'
 
       - name: Compile arm64 iOS dylib
         run: |
@@ -35,9 +35,9 @@ jobs:
           file LCSourceGrid.dylib
           ls -lh LCSourceGrid.dylib
 
-      - name: Publish build-63.2 release
+      - name: Publish build-63.3 release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-63.2
-          name: LCSourceGrid build-63.2 导出分享修复
+          tag_name: build-63.3
+          name: LCSourceGrid build-63.3 导出分享修复
           files: LCSourceGrid.dylib
