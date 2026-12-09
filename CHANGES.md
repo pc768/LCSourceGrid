@@ -1,5 +1,21 @@
 # Change Log
 
+## build-50 (2026-12-09)
+
+### Export list protection
+- Tap-to-export now keeps an immutable snapshot of the update/source apps before presenting the export controller.
+- The export controller receives both the passed snapshot and an initial copy of the list, preventing a later source refresh from releasing the passed apps.
+- The export panel title and visible count label make the loaded build and data counts easy to verify on-device.
+- Leading swipe share and trailing delete cleanup remain unchanged.
+
+### Build artifact
+- Release: https://github.com/pc768/LCSourceGrid/releases/tag/build-50
+- Mach-O 64-bit arm64 dynamically linked shared library.
+- Size: 347,024 bytes.
+- SHA-256: 8918995d3edf5c7fbf6fd3dc69895e9b15f8dc8e4d5fa012ec1de6f7a92fa907
+- Build source CDN: `https://aka.doubaocdn.com/s/7Nqk9KIbfI`
+- Build source SHA-256: `3572561507c9c3daea88bdaf71e3dd410f636c22cdc3289893ea9093d19514b0`
+
 ## build-48 (2026-12-09)
 
 ### Export-panel diagnosis
