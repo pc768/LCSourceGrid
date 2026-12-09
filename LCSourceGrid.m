@@ -14,6 +14,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <limits.h>
 #import <objc/runtime.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <zlib.h>
@@ -327,11 +328,14 @@ static NSString *LCSGVersionCompareText(LCSGAppItem *app) {
 #pragma mark - Local IPA ZIP Helpers
 
 static NSData *LCSGInflateZIPEntry(NSData *compressed, NSUInteger expectedSize) {
-    if (compressed.length == 0) return nil;
+    if (compressed.length == 0 || compressed.length > (NSUInteger)UINT_MAX) return nil;
     z_stream stream = {0};
     if (inflateInit2(&stream, -15) != Z_OK) return nil;
 
-    NSMutableData *output = [NSMutableData dataWithCapacity:expectedSize > 0 ? expectedSize : 64 * 1024];
+    NSUInteger capacity = expectedSize > 0 ? expectedSize : 64 * 1024;
+    if (capacity > 256ULL * 1024 * 1024) capacity = 256ULL * 1024 * 1024;
+    NSMutableData *output = [NSMutableData dataWithCapacity:capacity];
+    if (!compressed.bytes) { inflateEnd(&stream); return nil; }
     stream.next_in = (Bytef *)compressed.bytes;
     stream.avail_in = (uInt)compressed.length;
 
@@ -352,6 +356,7 @@ static NSDictionary<NSString *, NSDictionary *> *LCSGZIPEntries(NSData *ipaData)
     if (!ipaData || ipaData.length < 22) return nil;
 
     const uint8_t *bytes = ipaData.bytes;
+    if (!bytes) return nil;
     NSUInteger totalLength = ipaData.length;
     NSUInteger minimumOffset = totalLength > 65557 ? totalLength - 65557 : 0;
     NSInteger eocdOffset = -1;
@@ -398,12 +403,13 @@ static NSDictionary<NSString *, NSDictionary *> *LCSGZIPEntries(NSData *ipaData)
         memcpy(&localOffset, bytes + offset + 42, sizeof(localOffset));
 
         NSUInteger nameStart = offset + 46;
-        if (nameStart + nameLength > totalLength) break;
+        NSUInteger centralEnd = nameStart + nameLength + extraLength + commentLength;
+        if (centralEnd > totalLength) break;
         NSString *name = [[NSString alloc] initWithBytes:bytes + nameStart
                                                    length:nameLength
                                                  encoding:NSUTF8StringEncoding];
-        if (localOffset + 30 > totalLength) {
-            offset += 46 + nameLength + extraLength + commentLength;
+        if (localOffset > totalLength || localOffset + 30 > totalLength) {
+            offset = centralEnd;
             continue;
         }
 
@@ -411,7 +417,12 @@ static NSDictionary<NSString *, NSDictionary *> *LCSGZIPEntries(NSData *ipaData)
         uint16_t localExtraLength = 0;
         memcpy(&localNameLength, bytes + localOffset + 26, sizeof(localNameLength));
         memcpy(&localExtraLength, bytes + localOffset + 28, sizeof(localExtraLength));
-        NSUInteger dataStart = localOffset + 30 + localNameLength + localExtraLength;
+        NSUInteger localEnd = localOffset + 30 + localNameLength + localExtraLength;
+        if (localEnd > totalLength) {
+            offset = centralEnd;
+            continue;
+        }
+        NSUInteger dataStart = localEnd;
         if (name.length > 0 && dataStart + compressedSize <= totalLength) {
             entries[name] = @{
                 @"method": @(method),
@@ -420,7 +431,7 @@ static NSDictionary<NSString *, NSDictionary *> *LCSGZIPEntries(NSData *ipaData)
                 @"dataStart": @(dataStart)
             };
         }
-        offset += 46 + nameLength + extraLength + commentLength;
+        offset = centralEnd;
     }
     return entries.count > 0 ? entries : nil;
 }
@@ -1019,7 +1030,7 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
 - (void)rescanWithCompletion:(void (^)(void))completion {
     dispatch_async(self.scanQueue, ^{
         NSError *resolveError = nil;
-        BOOL folderOK = [self resolveFolderURLWithError:&resolveError];
+        BOOL folderOK = NO;
         NSMutableArray<LCSGAppItem *> *items = [NSMutableArray array];
         NSMutableSet<NSString *> *seen = [NSMutableSet set];
         NSUInteger ipaFileCount = 0;
@@ -1027,45 +1038,52 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
         __block NSError *folderError = nil;
         NSString *message = nil;
 
-        if (!folderOK) {
-            message = self.errorMessage.length > 0 ? self.errorMessage : @"无法访问本机 IPA 文件夹";
-        } else {
-            NSDirectoryEnumerator *enumerator = [[NSFileManager defaultManager] enumeratorAtURL:self.folderURL
-                                                  includingPropertiesForKeys:@[NSURLFileSizeKey]
-                                                                     options:NSDirectoryEnumerationSkipsHiddenFiles
-                                                                errorHandler:^BOOL(NSURL *url, NSError *error) {
-                                                                    folderError = error;
-                                                                    return YES;
-                                                                }];
-            NSURL *fileURL = nil;
-            while ((fileURL = [enumerator nextObject])) {
-                if (![fileURL.pathExtension.lowercaseString isEqualToString:@"ipa"]) continue;
-                ipaFileCount++;
-                LCSGAppItem *item = [self appItemForIPAURL:fileURL];
-                if (!item) {
-                    parseFailureCount++;
-                    continue;
-                }
-                NSString *identity = item.bundleIdentifier.length > 0 ? item.bundleIdentifier : item.name;
-                NSString *key = [NSString stringWithFormat:@"%@|%@", identity, item.version ?: @""];
-                if ([seen containsObject:key]) continue;
-                [seen addObject:key];
-                [items addObject:item];
-            }
-        }
+        @try {
+            folderOK = [self resolveFolderURLWithError:&resolveError];
 
-        if (items.count == 0) {
-            if (ipaFileCount == 0) {
-                message = folderError.localizedDescription.length > 0 ? folderError.localizedDescription : @"文件夹中没有找到 IPA 文件";
+            if (!folderOK) {
+                message = self.errorMessage.length > 0 ? self.errorMessage : @"无法访问本机 IPA 文件夹";
             } else {
-                message = [NSString stringWithFormat:@"已找到 %lu 个 IPA，其中 %lu 个解析失败", (unsigned long)ipaFileCount, (unsigned long)parseFailureCount];
+                NSDirectoryEnumerator *enumerator = [[NSFileManager defaultManager] enumeratorAtURL:self.folderURL
+                                                              includingPropertiesForKeys:@[NSURLFileSizeKey]
+                                                                                 options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                                            errorHandler:^BOOL(NSURL *url, NSError *error) {
+                                                                                folderError = error;
+                                                                                return YES;
+                                                                            }];
+                NSURL *fileURL = nil;
+                while ((fileURL = [enumerator nextObject])) {
+                    if (![fileURL.pathExtension.lowercaseString isEqualToString:@"ipa"]) continue;
+                    ipaFileCount++;
+                    LCSGAppItem *item = [self appItemForIPAURL:fileURL];
+                    if (!item) {
+                        parseFailureCount++;
+                        continue;
+                    }
+                    NSString *identity = item.bundleIdentifier.length > 0 ? item.bundleIdentifier : item.name;
+                    NSString *key = [NSString stringWithFormat:@"%@|%@", identity, item.version ?: @""];
+                    if ([seen containsObject:key]) continue;
+                    [seen addObject:key];
+                    [items addObject:item];
+                }
             }
-        }
 
-        [[LCSGInstalledAppRegistry shared] reload];
-        NSDictionary<NSString *, NSString *> *installedVersions = [[LCSGInstalledAppRegistry shared] installedVersions];
-        for (LCSGAppItem *app in items) {
-            [self applyInstalledStatus:app installedVersions:installedVersions];
+            if (items.count == 0) {
+                if (ipaFileCount == 0) {
+                    message = folderError.localizedDescription.length > 0 ? folderError.localizedDescription : @"文件夹中没有找到 IPA 文件";
+                } else {
+                    message = [NSString stringWithFormat:@"已找到 %lu 个 IPA，其中 %lu 个解析失败", (unsigned long)ipaFileCount, (unsigned long)parseFailureCount];
+                }
+            }
+
+            [[LCSGInstalledAppRegistry shared] reload];
+            NSDictionary<NSString *, NSString *> *installedVersions = [[LCSGInstalledAppRegistry shared] installedVersions];
+            for (LCSGAppItem *app in items) {
+                [self applyInstalledStatus:app installedVersions:installedVersions];
+            }
+        } @catch (NSException *exception) {
+            NSLog(@"[LCSourceGrid] local IPA scan failed: %@", exception.reason);
+            message = @"本机 IPA 扫描遇到异常，已跳过本次扫描";
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1078,39 +1096,44 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
 }
 
 - (nullable LCSGAppItem *)appItemForIPAURL:(NSURL *)ipaURL {
-    NSData *ipaData = [NSData dataWithContentsOfURL:ipaURL];
-    if (ipaData.length == 0) return nil;
+    @try {
+        NSData *ipaData = [NSData dataWithContentsOfURL:ipaURL];
+        if (ipaData.length == 0) return nil;
 
-    NSString *appDirectory = LCSGAppDirectoryInZIP(ipaData);
-    NSDictionary *info = LCSGIPAInfoDictionary(ipaData, appDirectory);
-    if (!info) return nil;
+        NSString *appDirectory = LCSGAppDirectoryInZIP(ipaData);
+        NSDictionary *info = LCSGIPAInfoDictionary(ipaData, appDirectory);
+        if (!info) return nil;
 
-    NSString *bundleIdentifier = LCSGString(info[@"CFBundleIdentifier"]);
-    NSString *version = LCSGString(info[@"CFBundleShortVersionString"]) ?: LCSGString(info[@"CFBundleVersion"]);
-    if (bundleIdentifier.length == 0 || version.length == 0) return nil;
+        NSString *bundleIdentifier = LCSGString(info[@"CFBundleIdentifier"]);
+        NSString *version = LCSGString(info[@"CFBundleShortVersionString"]) ?: LCSGString(info[@"CFBundleVersion"]);
+        if (bundleIdentifier.length == 0 || version.length == 0) return nil;
 
-    NSString *name = LCSGString(info[@"CFBundleDisplayName"]) ?: LCSGString(info[@"CFBundleName"]) ?: [ipaURL.lastPathComponent stringByDeletingPathExtension];
-    LCSGAppItem *item = [[LCSGAppItem alloc] init];
-    item.name = name;
-    item.bundleIdentifier = bundleIdentifier;
-    item.version = version;
-    item.isLocal = YES;
-    item.sourceName = @"本机应用";
-    item.sourceURL = self.folderURL.absoluteString;
-    item.downloadURL = ipaURL.absoluteString;
+        NSString *name = LCSGString(info[@"CFBundleDisplayName"]) ?: LCSGString(info[@"CFBundleName"]) ?: [ipaURL.lastPathComponent stringByDeletingPathExtension];
+        LCSGAppItem *item = [[LCSGAppItem alloc] init];
+        item.name = name;
+        item.bundleIdentifier = bundleIdentifier;
+        item.version = version;
+        item.isLocal = YES;
+        item.sourceName = @"本机应用";
+        item.sourceURL = self.folderURL.absoluteString;
+        item.downloadURL = ipaURL.absoluteString;
 
-    NSNumber *fileSize = nil;
-    [ipaURL getResourceValue:&fileSize forKey:NSURLFileSizeKey error:nil];
-    item.size = fileSize.longLongValue;
+        NSNumber *fileSize = nil;
+        [ipaURL getResourceValue:&fileSize forKey:NSURLFileSizeKey error:nil];
+        item.size = fileSize.longLongValue;
 
-    item.iconURL = [self iconURLForIPAData:ipaData appDirectory:appDirectory info:info ipaURL:ipaURL bundleID:bundleIdentifier version:version];
+        item.iconURL = [self iconURLForIPAData:ipaData appDirectory:appDirectory info:info ipaURL:ipaURL bundleID:bundleIdentifier version:version];
 
-    LCSGAppVersion *versionItem = [[LCSGAppVersion alloc] init];
-    versionItem.version = version;
-    versionItem.downloadURL = item.downloadURL;
-    versionItem.size = item.size;
-    item.versions = @[versionItem];
-    return item;
+        LCSGAppVersion *versionItem = [[LCSGAppVersion alloc] init];
+        versionItem.version = version;
+        versionItem.downloadURL = item.downloadURL;
+        versionItem.size = item.size;
+        item.versions = @[versionItem];
+        return item;
+    } @catch (NSException *exception) {
+        NSLog(@"[LCSourceGrid] local IPA parse failed: %@", exception.reason);
+        return nil;
+    }
 }
 
 - (nullable NSString *)iconURLForIPAData:(NSData *)ipaData
@@ -4403,29 +4426,33 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 }
 
 - (void)tick {
-    UIWindow *window = [self activeKeyWindow];
-    if (!window) return;
+    @try {
+        UIWindow *window = [self activeKeyWindow];
+        if (!window) return;
 
-    UITabBarController *tbc = self.tabBarController;
-    if (!tbc || tbc.view.window != window) {
-        tbc = [self findTabBarControllerFrom:window.rootViewController];
-        self.tabBarController = tbc;
-    }
-    if (!tbc) return;
+        UITabBarController *tbc = self.tabBarController;
+        if (!tbc || tbc.view.window != window) {
+            tbc = [self findTabBarControllerFrom:window.rootViewController];
+            self.tabBarController = tbc;
+        }
+        if (!tbc) return;
 
-    BOOL sideStore = [self runningInsideBuiltinSideStore] || [self isSideStoreTabBarController:tbc];
-    BOOL onSources = !sideStore && [self isOnSourcesTab:tbc];
-    BOOL hasModal = (tbc.presentedViewController != nil || self.overlayVC.presentedViewController != nil);
+        BOOL sideStore = [self runningInsideBuiltinSideStore] || [self isSideStoreTabBarController:tbc];
+        BOOL onSources = !sideStore && [self isOnSourcesTab:tbc];
+        BOOL hasModal = (tbc.presentedViewController != nil || self.overlayVC.presentedViewController != nil);
 
-    [self ensureFloatingButtonInWindow:window];
-    [self ensureContinueInstallButtonInWindow:window];
-    self.floatingToggleButton.hidden = (!onSources || hasModal);
-    self.continueInstallButton.hidden = (sideStore || LCSGPendingInstallPaths().count == 0 || hasModal);
+        [self ensureFloatingButtonInWindow:window];
+        [self ensureContinueInstallButtonInWindow:window];
+        self.floatingToggleButton.hidden = (!onSources || hasModal);
+        self.continueInstallButton.hidden = (sideStore || LCSGPendingInstallPaths().count == 0 || hasModal);
 
-    if (onSources && self.overlayActive) {
-        [self mountOverlayOnTabBarController:tbc];
-    } else {
-        [self hideOverlay];
+        if (onSources && self.overlayActive) {
+            [self mountOverlayOnTabBarController:tbc];
+        } else {
+            [self hideOverlay];
+        }
+    } @catch (NSException *exception) {
+        NSLog(@"[LCSourceGrid] coordinator tick failed: %@", exception.reason);
     }
 }
 
