@@ -2334,9 +2334,11 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     [self reloadExportApps];
 }
 
-- (NSString *)hiddenIdentityForApp:(LCSGAppItem *)app {
-    NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
-    return identity.length > 0 ? [identity lowercaseString] : @"";
+- (NSSet<NSString *> *)hiddenIdentitiesForApp:(LCSGAppItem *)app {
+    NSMutableSet<NSString *> *identities = [NSMutableSet set];
+    if (app.bundleIdentifier.length > 0) [identities addObject:[app.bundleIdentifier lowercaseString]];
+    if (app.name.length > 0) [identities addObject:[app.name lowercaseString]];
+    return identities;
 }
 
 - (NSString *)hiddenExportAppsFilePath {
@@ -2357,8 +2359,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 - (void)hideExportApps:(NSArray<LCSGAppItem *> *)apps {
     NSMutableSet<NSString *> *hidden = [self hiddenExportAppIdentities];
     for (LCSGAppItem *app in apps) {
-        NSString *identity = [self hiddenIdentityForApp:app];
-        if (identity.length > 0) [hidden addObject:identity];
+        [hidden addObjectsFromArray:[[self hiddenIdentitiesForApp:app] allObjects]];
     }
     NSArray<NSString *> *saved = [hidden allObjects];
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -2390,7 +2391,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         BOOL installed = app.installedVersion.length > 0 ||
             (app.bundleIdentifier.length > 0 && installedVersions[app.bundleIdentifier] != nil);
         if (!installed) continue;
-        if ([hiddenIdentities containsObject:[self hiddenIdentityForApp:app]]) continue;
+        if ([hiddenIdentities intersectsSet:[self hiddenIdentitiesForApp:app]]) continue;
         NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
         NSString *key = [NSString stringWithFormat:@"%@|%@", identity, app.version ?: @""];
         if (key.length > 0) {
@@ -2401,7 +2402,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     }
     for (LCSGAppItem *app in [[LCSGExporter shared] readyAppItemsFromExportedIPAs]) {
         if (app.installedVersion.length == 0) continue;
-        if ([hiddenIdentities containsObject:[self hiddenIdentityForApp:app]]) continue;
+        if ([hiddenIdentities intersectsSet:[self hiddenIdentitiesForApp:app]]) continue;
         NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
         NSString *key = [NSString stringWithFormat:@"%@|%@", identity, app.version ?: @""];
         if (key.length > 0 && ![seenKeys containsObject:key]) {
@@ -2411,7 +2412,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     }
     if (exportApps.count == 0 && self.initialApps.count > 0) {
         for (LCSGAppItem *app in self.initialApps) {
-            if (![hiddenIdentities containsObject:[self hiddenIdentityForApp:app]]) [exportApps addObject:app];
+            if (![hiddenIdentities intersectsSet:[self hiddenIdentitiesForApp:app]]) [exportApps addObject:app];
         }
     }
     [[LCSGExporter shared] restoreReadyStateForApps:exportApps];
@@ -2443,6 +2444,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     UIContextualAction *action = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
                                                                           title:@"删除"
                                                                         handler:^(UIContextualAction * _Nonnull contextualAction, UIView * _Nonnull sourceView, void (^ _Nonnull completionHandler)(BOOL)) {
+        [self hideExportApps:@[app]];
         [[LCSGExporter shared] deleteSavedFileForApp:app];
         NSMutableArray *apps = [NSMutableArray arrayWithArray:self.apps];
         [apps removeObjectAtIndex:indexPath.row];
