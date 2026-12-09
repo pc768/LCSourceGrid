@@ -29,6 +29,7 @@ static NSString *const kLCSGLayoutModeKey    = @"LCSourceGrid.layoutMode";   // 
 static NSString *const kLCSGSortModeKey      = @"LCSourceGrid.sortMode";     // 0 = Default, 1 = Date Desc, 2 = Name A-Z
 static NSString *const kLCSGCustomSourcesKey = @"LCSourceGrid.customSources";
 static NSString *const kLCSGPendingInstallKey = @"LCSourceGrid.pendingInstallURLs";
+static NSString *const kLCSGHiddenExportAppsKey = @"LCSourceGrid.hiddenExportApps";
 
 static NSString *LCSGPendingInstallQueuePath(void) {
     NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -2333,6 +2334,27 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     [self reloadExportApps];
 }
 
+- (NSString *)hiddenKeyForApp:(LCSGAppItem *)app {
+    NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
+    return [NSString stringWithFormat:@"%@|%@", identity ?: @"", app.version ?: @""];
+}
+
+- (NSMutableSet<NSString *> *)hiddenExportAppKeys {
+    NSArray<NSString *> *stored = [[NSUserDefaults standardUserDefaults] arrayForKey:kLCSGHiddenExportAppsKey] ?: @[];
+    return [NSMutableSet setWithArray:stored];
+}
+
+- (void)hideExportApps:(NSArray<LCSGAppItem *> *)apps {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSMutableArray<NSString *> *hidden = [NSMutableArray arrayWithArray:[defaults arrayForKey:kLCSGHiddenExportAppsKey] ?: @[]];
+    for (LCSGAppItem *app in apps) {
+        NSString *key = [self hiddenKeyForApp:app];
+        if (key.length > 0 && ![hidden containsObject:key]) [hidden addObject:key];
+    }
+    [defaults setObject:hidden forKey:kLCSGHiddenExportAppsKey];
+    [defaults synchronize];
+}
+
 - (void)reloadExportApps {
     NSDictionary<NSString *, NSString *> *installedVersions = [[LCSGInstalledAppRegistry shared] installedVersions];
     NSArray<LCSGSourceRepo *> *repos = [LCSGSourceManager shared].repos;
@@ -2346,6 +2368,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     if (pendingUpdateApps.count > 0) [baseApps addObjectsFromArray:pendingUpdateApps];
     if (allRepoApps.count > 0) [baseApps addObjectsFromArray:allRepoApps];
 
+    NSMutableSet<NSString *> *hiddenKeys = [self hiddenExportAppKeys];
     NSMutableArray<LCSGAppItem *> *exportApps = [NSMutableArray array];
     NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
     for (LCSGAppItem *app in baseApps) {
@@ -2353,6 +2376,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         BOOL installed = app.installedVersion.length > 0 ||
             (app.bundleIdentifier.length > 0 && installedVersions[app.bundleIdentifier] != nil);
         if (!installed) continue;
+        if ([hiddenKeys containsObject:[self hiddenKeyForApp:app]]) continue;
         NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
         NSString *key = [NSString stringWithFormat:@"%@|%@", identity, app.version ?: @""];
         if (key.length > 0) {
@@ -2363,6 +2387,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     }
     for (LCSGAppItem *app in [[LCSGExporter shared] readyAppItemsFromExportedIPAs]) {
         if (app.installedVersion.length == 0) continue;
+        if ([hiddenKeys containsObject:[self hiddenKeyForApp:app]]) continue;
         NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
         NSString *key = [NSString stringWithFormat:@"%@|%@", identity, app.version ?: @""];
         if (key.length > 0 && ![seenKeys containsObject:key]) {
@@ -2752,9 +2777,10 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     }];
 
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"删除所选 IPA"
-                                                                 message:[NSString stringWithFormat:@"将删除 %lu 个已下载 IPA 的本地文件，是否继续？", (unsigned long)selectedApps.count]
+                                                                 message:[NSString stringWithFormat:@"将删除 %lu 个 IPA 的本地文件，并从导出列表隐藏，是否继续？", (unsigned long)selectedApps.count]
                                                           preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+        [self hideExportApps:selectedApps];
         for (LCSGAppItem *app in selectedApps) {
             [[LCSGExporter shared] deleteSavedFileForApp:app];
         }
