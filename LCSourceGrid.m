@@ -2371,7 +2371,6 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 }
 
 - (void)reloadExportApps {
-    NSDictionary<NSString *, NSString *> *installedVersions = [[LCSGInstalledAppRegistry shared] installedVersions];
     NSArray<LCSGSourceRepo *> *repos = [LCSGSourceManager shared].repos;
     NSMutableArray<LCSGAppItem *> *allRepoApps = [NSMutableArray array];
     for (LCSGSourceRepo *repo in repos) [allRepoApps addObjectsFromArray:repo.apps ?: @[]];
@@ -2387,10 +2386,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     NSMutableArray<LCSGAppItem *> *exportApps = [NSMutableArray array];
     NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
     for (LCSGAppItem *app in baseApps) {
-        if (app.installStatus == LCSGInstallStatusUpToDate) continue;
-        BOOL installed = app.installedVersion.length > 0 ||
-            (app.bundleIdentifier.length > 0 && installedVersions[app.bundleIdentifier] != nil);
-        if (!installed) continue;
+        if (app.installStatus != LCSGInstallStatusOutdated) continue;
         if ([hiddenIdentities intersectsSet:[self hiddenIdentitiesForApp:app]]) continue;
         NSString *identity = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
         NSString *key = [NSString stringWithFormat:@"%@|%@", identity, app.version ?: @""];
@@ -2512,11 +2508,17 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     BOOL selected = [self.selectedRows containsIndex:indexPath.row];
     cell.textLabel.text = selected ? [@"✓ " stringByAppendingString:appTitle] : appTitle;
     NSMutableArray<NSString *> *rowParts = [NSMutableArray array];
+    BOOL versionsMatch = app.installedVersion.length > 0 && app.version.length > 0 &&
+        [app.installedVersion isEqualToString:app.version];
     if (app.installedVersion.length > 0) {
-        [rowParts addObject:[NSString stringWithFormat:@"v%@", app.installedVersion]];
-        [rowParts addObject:@"已安装"];
+        if (versionsMatch) {
+            [rowParts addObject:@"已安装"];
+        } else {
+            [rowParts addObject:[NSString stringWithFormat:@"v%@", app.installedVersion]];
+            [rowParts addObject:@"已安装"];
+        }
     }
-    if (app.version.length > 0) {
+    if (app.version.length > 0 && !versionsMatch) {
         [rowParts addObject:[NSString stringWithFormat:@"可更新 v%@", app.version]];
     }
     NSString *exportDetail = [[LCSGExporter shared] detailTextForApp:app];
