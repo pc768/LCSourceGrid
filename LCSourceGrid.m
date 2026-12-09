@@ -3783,9 +3783,6 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         [weakSelf.refreshControl endRefreshing];
         [weakSelf rebuildDisplayedApps];
     }];
-    [[LCSGLocalIPAManager shared] rescanWithCompletion:^{
-        [weakSelf rebuildDisplayedApps];
-    }];
 }
 
 #pragma mark - Actions
@@ -4161,6 +4158,9 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     if (collectionView == _pillCollectionView) {
         self.selectedPillIndex = indexPath.item;
         [self rebuildDisplayedApps];
+        if (indexPath.item == 2) {
+            [self rescanLocalApps];
+        }
         [collectionView scrollToItemAtIndexPath:indexPath atScrollPosition:UICollectionViewScrollPositionCenteredHorizontally animated:YES];
         return;
     }
