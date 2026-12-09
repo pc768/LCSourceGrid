@@ -2202,6 +2202,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 @property (nonatomic, strong) UIView *batchProgressBar;
 @property (nonatomic, strong) UIButton *installAllButton;
 @property (nonatomic, strong) UIButton *selectAllButton;
+@property (nonatomic, strong) UIButton *shareReadyButton;
 @property (nonatomic, strong) UIButton *clearSelectedButton;
 @property (nonatomic, copy) NSArray *pendingInstallURLs;
 @property (nonatomic, strong) NSMutableIndexSet *selectedRows;
@@ -2239,13 +2240,13 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     UIButton *downloadAll = [self makeActionButtonWithTitle:@"下载全部" action:@selector(tapDownloadAll) color:[UIColor systemBlueColor]];
     self.installAllButton = [self makeActionButtonWithTitle:@"安装全部" action:@selector(tapInstallAll) color:[UIColor systemBlueColor]];
     self.selectAllButton = [self makeActionButtonWithTitle:@"全选" action:@selector(tapSelectAll) color:[UIColor secondaryLabelColor]];
-    UIButton *shareReady = [self makeActionButtonWithTitle:@"分享已下载" action:@selector(tapShareReady) color:[UIColor secondaryLabelColor]];
+    self.shareReadyButton = [self makeActionButtonWithTitle:@"一键分享" action:@selector(tapShareReady) color:[UIColor secondaryLabelColor]];
     self.clearSelectedButton = [self makeActionButtonWithTitle:@"删除所选" action:@selector(tapClearSelected) color:[UIColor systemRedColor]];
 
     [primaryRow addArrangedSubview:downloadAll];
     [primaryRow addArrangedSubview:self.installAllButton];
     [secondaryRow addArrangedSubview:self.selectAllButton];
-    [secondaryRow addArrangedSubview:shareReady];
+    [secondaryRow addArrangedSubview:self.shareReadyButton];
     [secondaryRow addArrangedSubview:self.clearSelectedButton];
 
     UIStackView *actionStack = [[UIStackView alloc] initWithArrangedSubviews:@[primaryRow, secondaryRow]];
@@ -2378,6 +2379,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     self.pendingInstallURLs = [self loadPendingInstallURLs];
     [self updateInstallButtonTitle];
     [self updateSelectAllButtonTitle];
+    [self updateShareButtonTitle];
     [self.tableView reloadData];
 
     if (self.pendingInstallURLs.count > 0) {
@@ -2491,12 +2493,23 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         progressView.tag = 1001;
         progressView.progress = progress;
         [cell.contentView addSubview:progressView];
+
+        UILabel *percentLabel = [[UILabel alloc] init];
+        percentLabel.tag = 1002;
+        percentLabel.text = [NSString stringWithFormat:@"%.0f%%", progress * 100.0];
+        percentLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+        percentLabel.textColor = [UIColor secondaryLabelColor];
+        percentLabel.textAlignment = NSTextAlignmentRight;
+        [cell.contentView addSubview:percentLabel];
+
         [NSLayoutConstraint activateConstraints:@[
             [progressView.leadingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.leadingAnchor],
-            [progressView.trailingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.trailingAnchor],
+            [progressView.trailingAnchor constraintEqualToAnchor:percentLabel.leadingAnchor constant:-6],
             [progressView.topAnchor constraintEqualToAnchor:cell.detailTextLabel.bottomAnchor constant:5],
             [progressView.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-6],
-            [progressView.heightAnchor constraintEqualToConstant:3]
+            [progressView.heightAnchor constraintEqualToConstant:3],
+            [percentLabel.trailingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.trailingAnchor],
+            [percentLabel.centerYAnchor constraintEqualToAnchor:progressView.centerYAnchor]
         ]];
     }
 
@@ -2623,6 +2636,24 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     NSUInteger totalCount = self.apps.count;
     NSString *title = [NSString stringWithFormat:@"全选 %lu/%lu", (unsigned long)selectedCount, (unsigned long)totalCount];
     [self.selectAllButton setTitle:title forState:UIControlStateNormal];
+}
+
+- (NSUInteger)readyAppCount {
+    LCSGExporter *exporter = [LCSGExporter shared];
+    NSUInteger readyCount = 0;
+    for (LCSGAppItem *app in self.apps) {
+        NSURL *savedFileURL = [exporter savedFileURLForApp:app];
+        LCSGExportState state = savedFileURL ? LCSGExportStateReady : [exporter stateForApp:app];
+        if (state == LCSGExportStateReady) readyCount += 1;
+    }
+    return readyCount;
+}
+
+- (void)updateShareButtonTitle {
+    NSUInteger readyCount = [self readyAppCount];
+    NSUInteger totalCount = self.apps.count;
+    NSString *title = [NSString stringWithFormat:@"一键分享 %lu/%lu", (unsigned long)readyCount, (unsigned long)totalCount];
+    [self.shareReadyButton setTitle:title forState:UIControlStateNormal];
 }
 
 - (void)tapInstallAll {
