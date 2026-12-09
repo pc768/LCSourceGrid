@@ -15,6 +15,8 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <zlib.h>
 
 @interface NSUserDefaults (LCSGLiveContainer)
 + (NSString *)lcGuestAppId;
@@ -30,6 +32,7 @@ static NSString *const kLCSGSortModeKey      = @"LCSourceGrid.sortMode";     // 
 static NSString *const kLCSGCustomSourcesKey = @"LCSourceGrid.customSources";
 static NSString *const kLCSGPendingInstallKey = @"LCSourceGrid.pendingInstallURLs";
 static NSString *const kLCSGHiddenExportAppsKey = @"LCSourceGrid.hiddenExportApps";
+static NSString *const kLCSGLocalFolderBookmarkKey = @"LCSourceGrid.localFolderBookmark";
 
 static NSString *LCSGPendingInstallQueuePath(void) {
     NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -264,6 +267,7 @@ static void LCSGLog(NSString *fmt, ...) {
 @property (nonatomic, copy) NSString *badge; // nil / updated / new
 @property (nonatomic, copy) NSString *installedVersion;
 @property (nonatomic, assign) LCSGInstallStatus installStatus;
+@property (nonatomic, assign) BOOL isLocal;
 @end
 
 @implementation LCSGAppItem
@@ -319,6 +323,143 @@ static NSString *LCSGVersionCompareText(LCSGAppItem *app) {
     return count;
 }
 @end
+
+#pragma mark - Local IPA ZIP Helpers
+
+static NSData *LCSGInflateZIPEntry(NSData *compressed, NSUInteger expectedSize) {
+    if (compressed.length == 0) return nil;
+    z_stream stream = {0};
+    if (inflateInit2(&stream, -15) != Z_OK) return nil;
+
+    NSMutableData *output = [NSMutableData dataWithCapacity:expectedSize > 0 ? expectedSize : 64 * 1024];
+    stream.next_in = (Bytef *)compressed.bytes;
+    stream.avail_in = (uInt)compressed.length;
+
+    uint8_t buffer[64 * 1024];
+    int result = Z_OK;
+    while (result == Z_OK) {
+        stream.next_out = buffer;
+        stream.avail_out = (uInt)sizeof(buffer);
+        result = inflate(&stream, Z_NO_FLUSH);
+        NSUInteger produced = sizeof(buffer) - stream.avail_out;
+        if (produced > 0) [output appendBytes:buffer length:produced];
+    }
+    inflateEnd(&stream);
+    return (result == Z_STREAM_END || output.length > 0) ? output : nil;
+}
+
+static NSData *LCSGZIPEntryData(NSData *ipaData, NSString *entryName) {
+    if (!ipaData || ipaData.length < 30 || entryName.length == 0) return nil;
+
+    const uint8_t *bytes = ipaData.bytes;
+    NSUInteger totalLength = ipaData.length;
+    NSUInteger offset = 0;
+
+    while (offset + 30 <= totalLength) {
+        uint32_t signature = 0;
+        memcpy(&signature, bytes + offset, sizeof(signature));
+        if (signature != 0x04034b50) break;
+
+        uint16_t method = 0;
+        uint16_t nameLength = 0;
+        uint16_t extraLength = 0;
+        uint32_t compressedSize = 0;
+        uint32_t uncompressedSize = 0;
+        memcpy(&method, bytes + offset + 4, sizeof(method));
+        memcpy(&compressedSize, bytes + offset + 14, sizeof(compressedSize));
+        memcpy(&uncompressedSize, bytes + offset + 18, sizeof(uncompressedSize));
+        memcpy(&nameLength, bytes + offset + 22, sizeof(nameLength));
+        memcpy(&extraLength, bytes + offset + 24, sizeof(extraLength));
+
+        NSUInteger nameStart = offset + 30;
+        if (nameStart + nameLength + extraLength > totalLength) break;
+
+        NSString *name = [[NSString alloc] initWithBytes:bytes + nameStart
+                                                   length:nameLength
+                                                 encoding:NSUTF8StringEncoding];
+        NSUInteger dataStart = nameStart + nameLength + extraLength;
+        if (dataStart + compressedSize > totalLength) break;
+
+        if (name && [name isEqualToString:entryName]) {
+            NSData *compressed = [ipaData subdataWithRange:NSMakeRange(dataStart, compressedSize)];
+            if (method == 0) return compressed;
+            if (method == 8) return LCSGInflateZIPEntry(compressed, uncompressedSize);
+            return nil;
+        }
+        offset = dataStart + compressedSize;
+    }
+    return nil;
+}
+
+static NSString *LCSGAppDirectoryInZIP(NSData *ipaData) {
+    if (!ipaData || ipaData.length < 30) return nil;
+    const uint8_t *bytes = ipaData.bytes;
+    NSUInteger totalLength = ipaData.length;
+    NSUInteger offset = 0;
+
+    while (offset + 30 <= totalLength) {
+        uint32_t signature = 0;
+        memcpy(&signature, bytes + offset, sizeof(signature));
+        if (signature != 0x04034b50) break;
+
+        uint16_t nameLength = 0;
+        uint16_t extraLength = 0;
+        uint32_t compressedSize = 0;
+        memcpy(&compressedSize, bytes + offset + 14, sizeof(compressedSize));
+        memcpy(&nameLength, bytes + offset + 22, sizeof(nameLength));
+        memcpy(&extraLength, bytes + offset + 24, sizeof(extraLength));
+
+        NSUInteger nameStart = offset + 30;
+        if (nameStart + nameLength + extraLength > totalLength) break;
+        NSString *name = [[NSString alloc] initWithBytes:bytes + nameStart
+                                                   length:nameLength
+                                                 encoding:NSUTF8StringEncoding];
+        NSUInteger dataStart = nameStart + nameLength + extraLength;
+        if (dataStart + compressedSize > totalLength) break;
+
+        if ([name hasPrefix:@"Payload/"]) {
+            NSRange appRange = [name rangeOfString:@".app/"];
+            if (appRange.location != NSNotFound) {
+                return [name substringToIndex:appRange.location + appRange.length];
+            }
+        }
+        offset = dataStart + compressedSize;
+    }
+    return nil;
+}
+
+static NSArray<NSString *> *LCSGIconNamesFromInfo(NSDictionary *info) {
+    NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
+    NSDictionary *icons = LCSGDict(info[@"CFBundleIcons"]);
+    NSDictionary *primary = LCSGDict(icons[@"CFBundlePrimaryIcon"]);
+    id primaryFiles = primary[@"CFBundleIconFiles"];
+    if ([primaryFiles isKindOfClass:[NSArray class]]) {
+        for (id file in primaryFiles) {
+            NSString *name = LCSGString(file);
+            if (name.length > 0) [names addObject:name];
+        }
+    }
+    id legacyFiles = info[@"CFBundleIconFiles"];
+    if ([legacyFiles isKindOfClass:[NSArray class]]) {
+        for (id file in legacyFiles) {
+            NSString *name = LCSGString(file);
+            if (name.length > 0) [names addObject:name];
+        }
+    }
+    return [names array];
+}
+
+static NSDictionary *LCSGIPAInfoDictionary(NSData *ipaData, NSString *appDirectory) {
+    if (appDirectory.length == 0) return nil;
+    NSData *plistData = LCSGZIPEntryData(ipaData, [appDirectory stringByAppendingPathComponent:@"Info.plist"]);
+    if (plistData.length == 0) return nil;
+    NSError *error = nil;
+    id plist = [NSPropertyListSerialization propertyListWithData:plistData
+                                                         options:NSPropertyListImmutable
+                                                          format:nil
+                                                           error:&error];
+    return LCSGDict(plist);
+}
 
 #pragma mark - Image Loader & Cache
 
@@ -406,6 +547,16 @@ static NSString *LCSGVersionCompareText(LCSGAppItem *app) {
             [self->_inflight removeObjectForKey:urlString];
             dispatch_async(dispatch_get_main_queue(), ^{
                 for (void (^cb)(UIImage *, NSString *) in cbs) cb(nil, urlString);
+            });
+            return;
+        }
+
+        if (url.isFileURL) {
+            NSData *fileData = [NSData dataWithContentsOfURL:url];
+            UIImage *img = fileData.length > 0 ? [UIImage imageWithData:fileData] : nil;
+            if (img) [self->_memCache setObject:img forKey:urlString];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(img, urlString);
             });
             return;
         }
@@ -715,6 +866,304 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
         if (bundleID.length > 0 && installedVersion.length > 0) {
             _versions[bundleID] = installedVersion;
         }
+    }
+}
+
+@end
+
+#pragma mark - Local IPA Manager
+
+@interface LCSGLocalIPAManager : NSObject <UIDocumentPickerDelegate>
+@property (nonatomic, strong, readonly) NSArray<LCSGAppItem *> *apps;
+@property (nonatomic, copy, readonly) NSString *errorMessage;
+@property (nonatomic, strong, readonly, nullable) NSURL *folderURL;
++ (instancetype)shared;
+- (BOOL)hasFolder;
+- (void)requestFolderFromViewController:(UIViewController *)viewController;
+- (void)rescanWithCompletion:(nullable void (^)(void))completion;
+- (NSArray<LCSGAppItem *> *)installableApps;
+- (void)installApps:(NSArray<LCSGAppItem *> *)apps fromViewController:(nullable UIViewController *)viewController;
+@end
+
+@interface LCSGLocalIPAManager ()
+@property (nonatomic, strong) NSArray<LCSGAppItem *> *apps;
+@property (nonatomic, copy) NSString *errorMessage;
+@property (nonatomic, strong, nullable) NSURL *folderURL;
+@property (nonatomic, strong) UIDocumentPickerViewController *folderPicker;
+@property (nonatomic, strong) dispatch_queue_t scanQueue;
+@property (nonatomic, strong) NSString *iconCacheDirectory;
+@end
+
+@implementation LCSGLocalIPAManager
+
++ (instancetype)shared {
+    static LCSGLocalIPAManager *instance;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[LCSGLocalIPAManager alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _apps = @[];
+        _scanQueue = dispatch_queue_create("com.lcsourcegrid.localipa", DISPATCH_QUEUE_SERIAL);
+        NSArray *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        _iconCacheDirectory = [caches.firstObject stringByAppendingPathComponent:@"LCSourceGridLocalIcons"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:_iconCacheDirectory withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    return self;
+}
+
+- (BOOL)hasFolder {
+    if (self.folderURL) return YES;
+    NSString *base64 = [[NSUserDefaults standardUserDefaults] stringForKey:kLCSGLocalFolderBookmarkKey];
+    return base64.length > 0;
+}
+
+- (BOOL)resolveFolderURLWithError:(NSError **)error {
+    if (self.folderURL) return YES;
+
+    NSString *base64 = [[NSUserDefaults standardUserDefaults] stringForKey:kLCSGLocalFolderBookmarkKey];
+    NSData *bookmarkData = base64 ? [[NSData alloc] initWithBase64EncodedString:base64 options:0] : nil;
+    if (bookmarkData.length == 0) {
+        self.errorMessage = @"请先选择存放本机 IPA 的文件夹";
+        return NO;
+    }
+
+    BOOL stale = NO;
+    NSURL *url = [NSURL URLByResolvingBookmarkData:bookmarkData
+                                           options:0
+                                     relativeToURL:nil
+                               bookmarkDataIsStale:&stale
+                                             error:error];
+    if (!url) {
+        self.errorMessage = @"文件夹书签已失效，请重新选择文件夹";
+        return NO;
+    }
+
+    [url startAccessingSecurityScopedResource];
+    self.folderURL = url;
+    return YES;
+}
+
+- (void)saveBookmarkForURL:(NSURL *)url {
+    NSError *error = nil;
+    NSData *bookmarkData = [url bookmarkDataWithOptions:0
+                          includingResourceValuesForKeys:nil
+                                           relativeToURL:nil
+                                                   error:&error];
+    if (bookmarkData) {
+        NSString *base64 = [bookmarkData base64EncodedStringWithOptions:0];
+        [[NSUserDefaults standardUserDefaults] setObject:base64 forKey:kLCSGLocalFolderBookmarkKey];
+    }
+}
+
+- (void)requestFolderFromViewController:(UIViewController *)viewController {
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    self.folderPicker = picker;
+    if (viewController) {
+        [viewController presentViewController:picker animated:YES completion:nil];
+    }
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    self.folderPicker = nil;
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+
+    [url startAccessingSecurityScopedResource];
+    self.folderURL = url;
+    [self saveBookmarkForURL:url];
+    self.errorMessage = nil;
+    [self rescanWithCompletion:nil];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    self.folderPicker = nil;
+}
+
+- (void)rescanWithCompletion:(void (^)(void))completion {
+    dispatch_async(self.scanQueue, ^{
+        NSError *resolveError = nil;
+        BOOL folderOK = [self resolveFolderURLWithError:&resolveError];
+        NSMutableArray<LCSGAppItem *> *items = [NSMutableArray array];
+        NSString *message = nil;
+
+        if (!folderOK) {
+            message = self.errorMessage.length > 0 ? self.errorMessage : @"无法访问本机 IPA 文件夹";
+        } else {
+            NSDirectoryEnumerator *enumerator = [[NSFileManager defaultManager] enumeratorAtURL:self.folderURL
+                                                  includingPropertiesForKeys:@[NSURLFileSizeKey]
+                                                                     options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                                errorHandler:nil];
+            NSMutableSet<NSString *> *seen = [NSMutableSet set];
+            NSURL *fileURL = nil;
+            while ((fileURL = [enumerator nextObject])) {
+                if (![fileURL.pathExtension.lowercaseString isEqualToString:@"ipa"]) continue;
+                LCSGAppItem *item = [self appItemForIPAURL:fileURL];
+                if (!item) continue;
+                NSString *identity = item.bundleIdentifier.length > 0 ? item.bundleIdentifier : item.name;
+                NSString *key = [NSString stringWithFormat:@"%@|%@", identity, item.version ?: @""];
+                if ([seen containsObject:key]) continue;
+                [seen addObject:key];
+                [items addObject:item];
+            }
+        }
+
+        [[LCSGInstalledAppRegistry shared] reload];
+        NSDictionary<NSString *, NSString *> *installedVersions = [[LCSGInstalledAppRegistry shared] installedVersions];
+        for (LCSGAppItem *app in items) {
+            [self applyInstalledStatus:app installedVersions:installedVersions];
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.apps = items;
+            self.errorMessage = message;
+            if (completion) completion();
+        });
+    });
+}
+
+- (nullable LCSGAppItem *)appItemForIPAURL:(NSURL *)ipaURL {
+    NSData *ipaData = [NSData dataWithContentsOfURL:ipaURL options:NSDataReadingMappedIfSafe error:nil];
+    if (ipaData.length == 0) return nil;
+
+    NSString *appDirectory = LCSGAppDirectoryInZIP(ipaData);
+    NSDictionary *info = LCSGIPAInfoDictionary(ipaData, appDirectory);
+    if (!info) return nil;
+
+    NSString *bundleIdentifier = LCSGString(info[@"CFBundleIdentifier"]);
+    NSString *version = LCSGString(info[@"CFBundleShortVersionString"]) ?: LCSGString(info[@"CFBundleVersion"]);
+    if (bundleIdentifier.length == 0 || version.length == 0) return nil;
+
+    NSString *name = LCSGString(info[@"CFBundleDisplayName"]) ?: LCSGString(info[@"CFBundleName"]) ?: [ipaURL.lastPathComponent stringByDeletingPathExtension];
+    LCSGAppItem *item = [[LCSGAppItem alloc] init];
+    item.name = name;
+    item.bundleIdentifier = bundleIdentifier;
+    item.version = version;
+    item.isLocal = YES;
+    item.sourceName = @"本机应用";
+    item.sourceURL = self.folderURL.absoluteString;
+    item.downloadURL = ipaURL.absoluteString;
+
+    NSNumber *fileSize = nil;
+    [ipaURL getResourceValue:&fileSize forKey:NSURLFileSizeKey error:nil];
+    item.size = fileSize.longLongValue;
+
+    item.iconURL = [self iconURLForIPAData:ipaData appDirectory:appDirectory info:info ipaURL:ipaURL bundleID:bundleIdentifier version:version];
+
+    LCSGAppVersion *versionItem = [[LCSGAppVersion alloc] init];
+    versionItem.version = version;
+    versionItem.downloadURL = item.downloadURL;
+    versionItem.size = item.size;
+    item.versions = @[versionItem];
+    return item;
+}
+
+- (nullable NSString *)iconURLForIPAData:(NSData *)ipaData
+                            appDirectory:(NSString *)appDirectory
+                                    info:(NSDictionary *)info
+                                  ipaURL:(NSURL *)ipaURL
+                                bundleID:(NSString *)bundleID
+                                 version:(NSString *)version {
+    if (appDirectory.length == 0) return nil;
+    NSArray<NSString *> *iconNames = LCSGIconNamesFromInfo(info);
+    for (NSString *rawName in iconNames) {
+        NSArray<NSString *> *candidates = @[
+            rawName,
+            [rawName stringByAppendingPathExtension:@"png"],
+            [rawName stringByAppendingString:@"@2x.png"]
+        ];
+        for (NSString *candidate in candidates) {
+            NSData *iconData = LCSGZIPEntryData(ipaData, [appDirectory stringByAppendingPathComponent:candidate]);
+            if (iconData.length == 0) continue;
+
+            NSString *cacheKey = [LCSGHashString([NSString stringWithFormat:@"%@|%@|%@|%@", ipaURL.path, bundleID, version, candidate]) stringByAppendingPathExtension:@"png"];
+            NSString *cachePath = [self.iconCacheDirectory stringByAppendingPathComponent:cacheKey];
+            if ([iconData writeToFile:cachePath atomically:YES]) {
+                return [NSURL fileURLWithPath:cachePath].absoluteString;
+            }
+        }
+    }
+    return nil;
+}
+
+- (void)applyInstalledStatus:(LCSGAppItem *)app installedVersions:(NSDictionary<NSString *, NSString *> *)installedVersions {
+    NSString *installedVersion = app.bundleIdentifier.length > 0 ? installedVersions[app.bundleIdentifier] : nil;
+    if (installedVersion.length == 0) {
+        app.installedVersion = nil;
+        app.installStatus = LCSGInstallStatusNone;
+        app.badge = nil;
+        return;
+    }
+
+    app.installedVersion = installedVersion;
+    NSArray<NSNumber *> *installedComponents = LCSGVersionComponents(installedVersion);
+    NSArray<NSNumber *> *sourceComponents = LCSGVersionComponents(app.version);
+    if (!installedComponents || !sourceComponents) {
+        app.installStatus = LCSGInstallStatusUnknown;
+        app.badge = nil;
+        return;
+    }
+
+    NSComparisonResult comparison = LCSGCompareVersionStrings(installedVersion, app.version);
+    app.installStatus = comparison == NSOrderedDescending ? LCSGInstallStatusOutdated : LCSGInstallStatusUpToDate;
+    app.badge = app.installStatus == LCSGInstallStatusOutdated ? @"updated" : nil;
+}
+
+- (NSArray<LCSGAppItem *> *)installableApps {
+    NSMutableArray<LCSGAppItem *> *result = [NSMutableArray array];
+    for (LCSGAppItem *app in self.apps) {
+        if (app.installStatus != LCSGInstallStatusUpToDate) [result addObject:app];
+    }
+    return result;
+}
+
+- (void)installApps:(NSArray<LCSGAppItem *> *)apps fromViewController:(UIViewController *)viewController {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+
+    for (LCSGAppItem *app in apps) {
+        if (!app.isLocal) continue;
+        NSURL *fileURL = [NSURL URLWithString:app.downloadURL];
+        if (!fileURL.isFileURL || ![fileManager fileExistsAtPath:fileURL.path]) continue;
+        if ([seen containsObject:fileURL.path]) continue;
+        [seen addObject:fileURL.path];
+        [paths addObject:fileURL.path];
+    }
+
+    if (paths.count == 0) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"暂无待安装 IPA"
+                                                                       message:@"当前没有可批量安装的本机 IPA。"
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        if (viewController) [viewController presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"批量安装本机 IPA"
+                                                                   message:[NSString stringWithFormat:@"将按顺序安装 %lu 个 IPA。", (unsigned long)paths.count]
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"继续" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        LCSGSetPendingInstallPaths(paths);
+        NSURL *firstFileURL = [NSURL fileURLWithPath:paths.firstObject];
+        [self openInstallFileURL:firstFileURL];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"稍后" style:UIAlertActionStyleCancel handler:nil]];
+    if (viewController) [viewController presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)openInstallFileURL:(NSURL *)fileURL {
+    NSURLComponents *components = [NSURLComponents componentsWithString:@"livecontainer://install"];
+    components.queryItems = @[[NSURLQueryItem queryItemWithName:@"url" value:fileURL.absoluteString]];
+    if (components.URL) {
+        [[UIApplication sharedApplication] openURL:components.URL options:@{} completionHandler:nil];
     }
 }
 
@@ -1592,6 +2041,17 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         installApp.sourceURL = app.sourceURL;
         installApp.version = versionString.length > 0 ? versionString : app.version;
         installApp.downloadURL = downloadURL;
+        installApp.isLocal = app.isLocal;
+    }
+
+    NSURL *localFileURL = [NSURL URLWithString:targetURL];
+    if (installApp.isLocal && localFileURL.isFileURL) {
+        NSURLComponents *components = [NSURLComponents componentsWithString:@"livecontainer://install"];
+        components.queryItems = @[[NSURLQueryItem queryItemWithName:@"url" value:localFileURL.absoluteString]];
+        if (components.URL) {
+            [[UIApplication sharedApplication] openURL:components.URL options:@{} completionHandler:nil];
+        }
+        return;
     }
 
     [[LCSGExporter shared] downloadApp:installApp completion:^{
@@ -2409,7 +2869,6 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     NSMutableArray<LCSGAppItem *> *allRepoApps = [NSMutableArray array];
     for (LCSGSourceRepo *repo in repos) [allRepoApps addObjectsFromArray:repo.apps ?: @[]];
     NSArray<LCSGAppItem *> *pendingUpdateApps = [[LCSGUpdateTracker shared] pendingAppsFromRepos:repos];
-    NSUInteger repoAppCount = allRepoApps.count;
 
     NSMutableArray<LCSGAppItem *> *baseApps = [NSMutableArray array];
     if (self.initialApps.count > 0) [baseApps addObjectsFromArray:self.initialApps];
@@ -3138,6 +3597,10 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     return (self.navMode == LCSGNavModeTwoLevel && self.activeRepo == nil && self.searchQuery.length == 0);
 }
 
+- (BOOL)isShowingLocalApps {
+    return (self.navMode == LCSGNavModeFlat && self.selectedPillIndex == 2);
+}
+
 - (void)updateChromeState {
     BOOL showPills = (self.navMode == LCSGNavModeFlat);
     _pillHeightConstraint.constant = showPills ? 40 : 0;
@@ -3156,6 +3619,8 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         [_backButton setTitle:[NSString stringWithFormat:@" %@ (%lu)", self.activeRepo.name, (unsigned long)self.displayedApps.count] forState:UIControlStateNormal];
     } else if ([self isShowingSourceList]) {
         _titleLabel.text = [NSString stringWithFormat:@"订阅源 (%lu)", (unsigned long)[LCSGSourceManager shared].repos.count];
+    } else if ([self isShowingLocalApps]) {
+        _titleLabel.text = [NSString stringWithFormat:@"本机应用 · 共 %lu 个 IPA", (unsigned long)self.displayedApps.count];
     } else {
         _titleLabel.text = [NSString stringWithFormat:@"源 · 共 %lu 个 IPA", (unsigned long)self.displayedApps.count];
     }
@@ -3170,12 +3635,14 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     } else if (self.navMode == LCSGNavModeFlat) {
         if (self.selectedPillIndex == 1) {
             [result addObjectsFromArray:[[LCSGUpdateTracker shared] pendingAppsFromRepos:repos]];
-        } else if (self.selectedPillIndex <= 0 || (NSUInteger)(self.selectedPillIndex - 2) >= repos.count) {
+        } else if (self.selectedPillIndex == 2) {
+            [result addObjectsFromArray:[LCSGLocalIPAManager shared].apps ?: @[]];
+        } else if (self.selectedPillIndex <= 0 || (NSUInteger)(self.selectedPillIndex - 3) >= repos.count) {
             for (LCSGSourceRepo *r in repos) {
                 [result addObjectsFromArray:r.apps ?: @[]];
             }
         } else {
-            LCSGSourceRepo *r = repos[(NSUInteger)(self.selectedPillIndex - 2)];
+            LCSGSourceRepo *r = repos[(NSUInteger)(self.selectedPillIndex - 3)];
             [result addObjectsFromArray:r.apps ?: @[]];
         }
     } else if (self.searchQuery.length > 0) {
@@ -3216,7 +3683,11 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     self.displayedApps = result;
     [self updateChromeState];
 
-    if (repos.count == 0) {
+    if ([self isShowingLocalApps]) {
+        _emptyLabel.hidden = (self.displayedApps.count > 0);
+        NSString *message = [LCSGLocalIPAManager shared].errorMessage;
+        _emptyLabel.text = message.length > 0 ? message : @"尚未选择文件夹\n\n点击右上角设置按钮，选择存放本机 IPA 的文件夹";
+    } else if (repos.count == 0) {
         _emptyLabel.hidden = NO;
         _emptyLabel.text = @"未自动检测到订阅源\n\n点击右上角设置按钮可「手动导入源链接」\n或查看「诊断信息」";
     } else if (![self isShowingSourceList] && self.displayedApps.count == 0) {
@@ -3236,6 +3707,9 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         [weakSelf.refreshControl endRefreshing];
         [weakSelf rebuildDisplayedApps];
     }];
+    [[LCSGLocalIPAManager shared] rescanWithCompletion:^{
+        [weakSelf rebuildDisplayedApps];
+    }];
 }
 
 #pragma mark - Actions
@@ -3246,7 +3720,42 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 }
 
 - (void)tapRefresh {
+    if ([self isShowingLocalApps]) {
+        [self rescanLocalApps];
+        return;
+    }
     [self reloadSourcesForce:YES];
+}
+
+- (void)rescanLocalApps {
+    __weak typeof(self) weakSelf = self;
+    [[LCSGLocalIPAManager shared] rescanWithCompletion:^{
+        [weakSelf rebuildDisplayedApps];
+    }];
+}
+
+- (void)presentLocalAppActions {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"本机应用"
+                                                                   message:@"选择文件夹后，IPA 只会显示在本机应用分组"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"选择 / 更换文件夹" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        [weakSelf presentLocalFolderPicker];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"重新扫描本机 IPA" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        [weakSelf rescanLocalApps];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"批量安装未安装 / 可更新" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        [[LCSGLocalIPAManager shared] installApps:[LCSGLocalIPAManager shared].installableApps fromViewController:weakSelf];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = _exportButton;
+    sheet.popoverPresentationController.sourceRect = _exportButton.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)presentLocalFolderPicker {
+    [[LCSGLocalIPAManager shared] requestFolderFromViewController:self];
 }
 
 - (void)tapCycleLayout {
@@ -3257,6 +3766,10 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 }
 
 - (void)tapExport {
+    if ([self isShowingLocalApps]) {
+        [self presentLocalAppActions];
+        return;
+    }
     NSArray<LCSGAppItem *> *exportSnapshot = [self.displayedApps copy] ?: @[];
     LCSGExportViewController *exportVC = [[LCSGExportViewController alloc] init];
     exportVC.initialApps = exportSnapshot;
@@ -3297,6 +3810,16 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"手动添加 / 导入源链接" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self presentAddSourceAlert];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"本机 IPA：选择 / 更换文件夹" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self presentLocalFolderPicker];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"本机 IPA：重新扫描" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self rescanLocalApps];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"本机 IPA：批量安装" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [[LCSGLocalIPAManager shared] installApps:[LCSGLocalIPAManager shared].installableApps fromViewController:self];
     }]];
 
     // [PATCH] 删除自定义源入口（只删插件自己加的源）
@@ -3447,7 +3970,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 
 - (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {
     if (collectionView == _pillCollectionView) {
-        return (NSInteger)[LCSGSourceManager shared].repos.count + 2;
+        return (NSInteger)[LCSGSourceManager shared].repos.count + 3;
     }
     if ([self isShowingSourceList]) {
         return (NSInteger)[LCSGSourceManager shared].repos.count;
@@ -3467,8 +3990,15 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
             NSInteger pending = [[LCSGUpdateTracker shared] globalPendingCount];
             [cell configureWithTitle:[NSString stringWithFormat:@"更新 (%ld)", (long)pending] selected:(self.selectedPillIndex == 1)];
             cell.onLongPress = nil;
+        } else if (indexPath.item == 2) {
+            NSUInteger localCount = [LCSGLocalIPAManager shared].apps.count;
+            [cell configureWithTitle:[NSString stringWithFormat:@"本机应用 (%lu)", (unsigned long)localCount] selected:(self.selectedPillIndex == 2)];
+            __weak typeof(self) weakSelf = self;
+            cell.onLongPress = ^{
+                [weakSelf presentLocalAppActions];
+            };
         } else {
-            LCSGSourceRepo *repo = [LCSGSourceManager shared].repos[(NSUInteger)(indexPath.item - 2)];
+            LCSGSourceRepo *repo = [LCSGSourceManager shared].repos[(NSUInteger)(indexPath.item - 3)];
             NSString *t = [NSString stringWithFormat:@"%@ (%lu)", repo.name, (unsigned long)repo.apps.count];
             [cell configureWithTitle:t selected:(self.selectedPillIndex == indexPath.item)];
             // [PATCH] 长按胶囊删除自定义源（非自定义源不弹窗）
@@ -3524,8 +4054,11 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         } else if (indexPath.item == 1) {
             NSInteger pending = [[LCSGUpdateTracker shared] globalPendingCount];
             title = [NSString stringWithFormat:@"更新 (%ld)", (long)pending];
+        } else if (indexPath.item == 2) {
+            NSUInteger localCount = [LCSGLocalIPAManager shared].apps.count;
+            title = [NSString stringWithFormat:@"本机应用 (%lu)", (unsigned long)localCount];
         } else {
-            LCSGSourceRepo *repo = [LCSGSourceManager shared].repos[(NSUInteger)(indexPath.item - 2)];
+            LCSGSourceRepo *repo = [LCSGSourceManager shared].repos[(NSUInteger)(indexPath.item - 3)];
             title = [NSString stringWithFormat:@"%@ (%lu)", repo.name, (unsigned long)repo.apps.count];
         }
         CGSize textSize = [title sizeWithAttributes:@{NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]}];
