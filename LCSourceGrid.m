@@ -2453,6 +2453,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         [self.selectedRows addIndex:indexPath.row];
     }
     [self updateSelectAllButtonTitle];
+    [self updateShareButtonTitle];
     [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
 }
 
@@ -2649,10 +2650,18 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     return readyCount;
 }
 
+- (NSArray<LCSGAppItem *> *)selectedApps {
+    NSMutableArray<LCSGAppItem *> *selectedApps = [NSMutableArray array];
+    [self.selectedRows enumerateIndexesUsingBlock:^(NSUInteger row, BOOL *stop) {
+        if (row < self.apps.count) [selectedApps addObject:self.apps[row]];
+    }];
+    return selectedApps;
+}
+
 - (void)updateShareButtonTitle {
-    NSUInteger readyCount = [self readyAppCount];
+    NSUInteger selectedCount = self.selectedRows.count;
     NSUInteger totalCount = self.apps.count;
-    NSString *title = [NSString stringWithFormat:@"一键分享 %lu/%lu", (unsigned long)readyCount, (unsigned long)totalCount];
+    NSString *title = [NSString stringWithFormat:@"一键分享 %lu/%lu", (unsigned long)selectedCount, (unsigned long)totalCount];
     [self.shareReadyButton setTitle:title forState:UIControlStateNormal];
 }
 
@@ -2725,6 +2734,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     [self.selectedRows removeAllIndexes];
     [self.selectedRows addIndexesInRange:NSMakeRange(0, self.apps.count)];
     [self updateSelectAllButtonTitle];
+    [self updateShareButtonTitle];
     [self.tableView reloadData];
 }
 
@@ -2804,9 +2814,16 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 }
 
 - (void)tapShareReady {
-    NSArray<NSURL *> *files = [[LCSGExporter shared] readyFileURLsForApps:self.apps];
+    NSArray<LCSGAppItem *> *selectedApps = [self selectedApps];
+    NSArray<NSURL *> *files = [[LCSGExporter shared] readyFileURLsForApps:selectedApps];
+    if (selectedApps.count == 0) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"未选择项目" message:@"请先勾选要分享的 App。" preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
     if (files.count == 0) {
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"暂无已下载 IPA" message:@"请先下载可更新 App 的 IPA。" preferredStyle:UIAlertControllerStyleAlert];
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"暂无已下载 IPA" message:@"所选 App 还没有下载完成，请先下载 IPA。" preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:alert animated:YES completion:nil];
         return;
@@ -2915,6 +2932,13 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     _exportButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [_exportButton setImage:[UIImage systemImageNamed:@"square.and.arrow.up"] forState:UIControlStateNormal];
     [_exportButton addTarget:self action:@selector(tapExport) forControlEvents:UIControlEventTouchUpInside];
+    _exportButton.backgroundColor = [UIColor systemBlueColor];
+    _exportButton.tintColor = [UIColor whiteColor];
+    _exportButton.layer.cornerRadius = 24;
+    _exportButton.layer.shadowColor = [UIColor blackColor].CGColor;
+    _exportButton.layer.shadowOpacity = 0.25;
+    _exportButton.layer.shadowOffset = CGSizeMake(0, 3);
+    _exportButton.layer.shadowRadius = 6;
     _exportButton.translatesAutoresizingMaskIntoConstraints = NO;
 
     [_topBar addSubview:_backButton];
@@ -2922,7 +2946,6 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     [_topBar addSubview:_refreshButton];
     [_topBar addSubview:_modeButton];
     [_topBar addSubview:_settingsButton];
-    [_topBar addSubview:_exportButton];
 
     // Search Bar
     _searchBar = [[UISearchBar alloc] init];
@@ -2979,6 +3002,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     _emptyLabel.hidden = YES;
     _emptyLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_emptyLabel];
+    [self.view addSubview:_exportButton];
 
     _pillHeightConstraint = [_pillCollectionView.heightAnchor constraintEqualToConstant:40];
 
@@ -3003,10 +3027,6 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         [_modeButton.centerYAnchor constraintEqualToAnchor:_topBar.centerYAnchor],
         [_modeButton.widthAnchor constraintEqualToConstant:34],
 
-        [_exportButton.trailingAnchor constraintEqualToAnchor:_refreshButton.leadingAnchor constant:-6],
-        [_exportButton.centerYAnchor constraintEqualToAnchor:_topBar.centerYAnchor],
-        [_exportButton.widthAnchor constraintEqualToConstant:34],
-
         [_refreshButton.trailingAnchor constraintEqualToAnchor:_modeButton.leadingAnchor constant:-6],
         [_refreshButton.centerYAnchor constraintEqualToAnchor:_topBar.centerYAnchor],
         [_refreshButton.widthAnchor constraintEqualToConstant:34],
@@ -3029,7 +3049,12 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         [_emptyLabel.centerXAnchor constraintEqualToAnchor:_mainCollectionView.centerXAnchor],
         [_emptyLabel.centerYAnchor constraintEqualToAnchor:_mainCollectionView.centerYAnchor constant:-30],
         [_emptyLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:32],
-        [_emptyLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-32]
+        [_emptyLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-32],
+
+        [_exportButton.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-18],
+        [_exportButton.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-128],
+        [_exportButton.widthAnchor constraintEqualToConstant:48],
+        [_exportButton.heightAnchor constraintEqualToConstant:48]
     ]];
 
     [self updateChromeState];
