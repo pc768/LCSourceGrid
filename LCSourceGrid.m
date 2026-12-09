@@ -348,82 +348,110 @@ static NSData *LCSGInflateZIPEntry(NSData *compressed, NSUInteger expectedSize) 
     return (result == Z_STREAM_END || output.length > 0) ? output : nil;
 }
 
-static NSData *LCSGZIPEntryData(NSData *ipaData, NSString *entryName) {
-    if (!ipaData || ipaData.length < 30 || entryName.length == 0) return nil;
+static NSDictionary<NSString *, NSDictionary *> *LCSGZIPEntries(NSData *ipaData) {
+    if (!ipaData || ipaData.length < 22) return nil;
 
     const uint8_t *bytes = ipaData.bytes;
     NSUInteger totalLength = ipaData.length;
-    NSUInteger offset = 0;
+    NSUInteger minimumOffset = totalLength > 65557 ? totalLength - 65557 : 0;
+    NSInteger eocdOffset = -1;
+    for (NSInteger i = (NSInteger)totalLength - 22; i >= (NSInteger)minimumOffset; i--) {
+        uint32_t signature = 0;
+        memcpy(&signature, bytes + i, sizeof(signature));
+        if (signature == 0x06054b50) {
+            eocdOffset = i;
+            break;
+        }
+    }
+    if (eocdOffset < 0) return nil;
 
-    while (offset + 30 <= totalLength) {
+    uint16_t totalEntries = 0;
+    uint32_t centralSize = 0;
+    uint32_t centralOffset = 0;
+    memcpy(&totalEntries, bytes + eocdOffset + 10, sizeof(totalEntries));
+    memcpy(&centralSize, bytes + eocdOffset + 12, sizeof(centralSize));
+    memcpy(&centralOffset, bytes + eocdOffset + 16, sizeof(centralOffset));
+    if (centralOffset + centralSize > totalLength) return nil;
+
+    NSMutableDictionary<NSString *, NSDictionary *> *entries = [NSMutableDictionary dictionary];
+    NSUInteger offset = centralOffset;
+    for (uint16_t index = 0; index < totalEntries; index++) {
+        if (offset + 46 > totalLength) break;
+
         uint32_t signature = 0;
         memcpy(&signature, bytes + offset, sizeof(signature));
-        if (signature != 0x04034b50) break;
+        if (signature != 0x02014b50) break;
 
         uint16_t method = 0;
         uint16_t nameLength = 0;
         uint16_t extraLength = 0;
+        uint16_t commentLength = 0;
+        uint32_t localOffset = 0;
         uint32_t compressedSize = 0;
         uint32_t uncompressedSize = 0;
-        memcpy(&method, bytes + offset + 4, sizeof(method));
-        memcpy(&compressedSize, bytes + offset + 14, sizeof(compressedSize));
-        memcpy(&uncompressedSize, bytes + offset + 18, sizeof(uncompressedSize));
-        memcpy(&nameLength, bytes + offset + 22, sizeof(nameLength));
-        memcpy(&extraLength, bytes + offset + 24, sizeof(extraLength));
+        memcpy(&method, bytes + offset + 10, sizeof(method));
+        memcpy(&compressedSize, bytes + offset + 20, sizeof(compressedSize));
+        memcpy(&uncompressedSize, bytes + offset + 24, sizeof(uncompressedSize));
+        memcpy(&nameLength, bytes + offset + 28, sizeof(nameLength));
+        memcpy(&extraLength, bytes + offset + 30, sizeof(extraLength));
+        memcpy(&commentLength, bytes + offset + 32, sizeof(commentLength));
+        memcpy(&localOffset, bytes + offset + 42, sizeof(localOffset));
 
-        NSUInteger nameStart = offset + 30;
-        if (nameStart + nameLength + extraLength > totalLength) break;
-
+        NSUInteger nameStart = offset + 46;
+        if (nameStart + nameLength > totalLength) break;
         NSString *name = [[NSString alloc] initWithBytes:bytes + nameStart
                                                    length:nameLength
                                                  encoding:NSUTF8StringEncoding];
-        NSUInteger dataStart = nameStart + nameLength + extraLength;
-        if (dataStart + compressedSize > totalLength) break;
-
-        if (name && [name isEqualToString:entryName]) {
-            NSData *compressed = [ipaData subdataWithRange:NSMakeRange(dataStart, compressedSize)];
-            if (method == 0) return compressed;
-            if (method == 8) return LCSGInflateZIPEntry(compressed, uncompressedSize);
-            return nil;
+        if (localOffset + 30 > totalLength) {
+            offset += 46 + nameLength + extraLength + commentLength;
+            continue;
         }
-        offset = dataStart + compressedSize;
+
+        uint16_t localNameLength = 0;
+        uint16_t localExtraLength = 0;
+        memcpy(&localNameLength, bytes + localOffset + 26, sizeof(localNameLength));
+        memcpy(&localExtraLength, bytes + localOffset + 28, sizeof(localExtraLength));
+        NSUInteger dataStart = localOffset + 30 + localNameLength + localExtraLength;
+        if (name.length > 0 && dataStart + compressedSize <= totalLength) {
+            entries[name] = @{
+                @"method": @(method),
+                @"compressed": @(compressedSize),
+                @"uncompressed": @(uncompressedSize),
+                @"dataStart": @(dataStart)
+            };
+        }
+        offset += 46 + nameLength + extraLength + commentLength;
     }
+    return entries.count > 0 ? entries : nil;
+}
+
+static NSData *LCSGZIPEntryData(NSData *ipaData, NSString *entryName) {
+    if (!ipaData || entryName.length == 0) return nil;
+    NSDictionary<NSString *, NSDictionary *> *entries = LCSGZIPEntries(ipaData);
+    NSDictionary *entry = entries[entryName];
+    if (!entry) return nil;
+
+    NSUInteger dataStart = [entry[@"dataStart"] unsignedIntegerValue];
+    uint32_t compressedSize = [entry[@"compressed"] unsignedIntValue];
+    uint32_t uncompressedSize = [entry[@"uncompressed"] unsignedIntValue];
+    uint16_t method = [entry[@"method"] unsignedShortValue];
+    if (dataStart + compressedSize > ipaData.length) return nil;
+
+    NSData *compressed = [ipaData subdataWithRange:NSMakeRange(dataStart, compressedSize)];
+    if (method == 0) return compressed;
+    if (method == 8) return LCSGInflateZIPEntry(compressed, uncompressedSize);
     return nil;
 }
 
 static NSString *LCSGAppDirectoryInZIP(NSData *ipaData) {
-    if (!ipaData || ipaData.length < 30) return nil;
-    const uint8_t *bytes = ipaData.bytes;
-    NSUInteger totalLength = ipaData.length;
-    NSUInteger offset = 0;
-
-    while (offset + 30 <= totalLength) {
-        uint32_t signature = 0;
-        memcpy(&signature, bytes + offset, sizeof(signature));
-        if (signature != 0x04034b50) break;
-
-        uint16_t nameLength = 0;
-        uint16_t extraLength = 0;
-        uint32_t compressedSize = 0;
-        memcpy(&compressedSize, bytes + offset + 14, sizeof(compressedSize));
-        memcpy(&nameLength, bytes + offset + 22, sizeof(nameLength));
-        memcpy(&extraLength, bytes + offset + 24, sizeof(extraLength));
-
-        NSUInteger nameStart = offset + 30;
-        if (nameStart + nameLength + extraLength > totalLength) break;
-        NSString *name = [[NSString alloc] initWithBytes:bytes + nameStart
-                                                   length:nameLength
-                                                 encoding:NSUTF8StringEncoding];
-        NSUInteger dataStart = nameStart + nameLength + extraLength;
-        if (dataStart + compressedSize > totalLength) break;
-
+    NSDictionary<NSString *, NSDictionary *> *entries = LCSGZIPEntries(ipaData);
+    for (NSString *name in entries) {
         if ([name hasPrefix:@"Payload/"]) {
             NSRange appRange = [name rangeOfString:@".app/"];
             if (appRange.location != NSNotFound) {
                 return [name substringToIndex:appRange.location + appRange.length];
             }
         }
-        offset = dataStart + compressedSize;
     }
     return nil;
 }
@@ -892,6 +920,7 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
 @property (nonatomic, strong) UIDocumentPickerViewController *folderPicker;
 @property (nonatomic, strong) dispatch_queue_t scanQueue;
 @property (nonatomic, strong) NSString *iconCacheDirectory;
+@property (nonatomic, copy) void (^onScanned)(void);
 @end
 
 @implementation LCSGLocalIPAManager
@@ -992,6 +1021,10 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
         NSError *resolveError = nil;
         BOOL folderOK = [self resolveFolderURLWithError:&resolveError];
         NSMutableArray<LCSGAppItem *> *items = [NSMutableArray array];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        NSUInteger ipaFileCount = 0;
+        NSUInteger parseFailureCount = 0;
+        __block NSError *folderError = nil;
         NSString *message = nil;
 
         if (!folderOK) {
@@ -1000,18 +1033,32 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
             NSDirectoryEnumerator *enumerator = [[NSFileManager defaultManager] enumeratorAtURL:self.folderURL
                                                   includingPropertiesForKeys:@[NSURLFileSizeKey]
                                                                      options:NSDirectoryEnumerationSkipsHiddenFiles
-                                                                errorHandler:nil];
-            NSMutableSet<NSString *> *seen = [NSMutableSet set];
+                                                                errorHandler:^BOOL(NSURL *url, NSError *error) {
+                                                                    folderError = error;
+                                                                    return YES;
+                                                                }];
             NSURL *fileURL = nil;
             while ((fileURL = [enumerator nextObject])) {
                 if (![fileURL.pathExtension.lowercaseString isEqualToString:@"ipa"]) continue;
+                ipaFileCount++;
                 LCSGAppItem *item = [self appItemForIPAURL:fileURL];
-                if (!item) continue;
+                if (!item) {
+                    parseFailureCount++;
+                    continue;
+                }
                 NSString *identity = item.bundleIdentifier.length > 0 ? item.bundleIdentifier : item.name;
                 NSString *key = [NSString stringWithFormat:@"%@|%@", identity, item.version ?: @""];
                 if ([seen containsObject:key]) continue;
                 [seen addObject:key];
                 [items addObject:item];
+            }
+        }
+
+        if (items.count == 0) {
+            if (ipaFileCount == 0) {
+                message = folderError.localizedDescription.length > 0 ? folderError.localizedDescription : @"文件夹中没有找到 IPA 文件";
+            } else {
+                message = [NSString stringWithFormat:@"已找到 %lu 个 IPA，其中 %lu 个解析失败", (unsigned long)ipaFileCount, (unsigned long)parseFailureCount];
             }
         }
 
@@ -1025,12 +1072,13 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
             self.apps = items;
             self.errorMessage = message;
             if (completion) completion();
+            if (self.onScanned) self.onScanned();
         });
     });
 }
 
 - (nullable LCSGAppItem *)appItemForIPAURL:(NSURL *)ipaURL {
-    NSData *ipaData = [NSData dataWithContentsOfURL:ipaURL options:NSDataReadingMappedIfSafe error:nil];
+    NSData *ipaData = [NSData dataWithContentsOfURL:ipaURL];
     if (ipaData.length == 0) return nil;
 
     NSString *appDirectory = LCSGAppDirectoryInZIP(ipaData);
@@ -3422,6 +3470,11 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
+
+    __weak typeof(self) weakSelf = self;
+    [LCSGLocalIPAManager shared].onScanned = ^{
+        [weakSelf rebuildDisplayedApps];
+    };
 
     [self setupUI];
     [self reloadSourcesForce:NO];
