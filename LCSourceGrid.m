@@ -2197,6 +2197,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 @property (nonatomic, copy) NSArray<LCSGAppItem *> *apps;
 @property (nonatomic, copy) NSArray<LCSGAppItem *> *initialApps;
 @property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UIView *actionBarView;
 @property (nonatomic, strong) UIAlertController *progressAlert;
 @property (nonatomic, strong) UIView *batchProgressBar;
 @property (nonatomic, strong) UIButton *installAllButton;
@@ -2211,7 +2212,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"IPA 导出 · build-49";
+    self.title = @"IPA 导出";
     self.view.backgroundColor = [UIColor systemBackgroundColor];
 
     self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStylePlain];
@@ -2229,6 +2230,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 
     UIView *actionBar = [[UIView alloc] init];
     actionBar.translatesAutoresizingMaskIntoConstraints = NO;
+    self.actionBarView = actionBar;
     [self.view addSubview:actionBar];
 
     UIStackView *primaryRow = [self actionRow];
@@ -2263,6 +2265,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     self.diagnosticLabel.textAlignment = NSTextAlignmentCenter;
     self.diagnosticLabel.numberOfLines = 0;
     self.diagnosticLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.diagnosticLabel.hidden = YES;
 
     [self.view addSubview:self.batchProgressBar];
     [self.view addSubview:self.diagnosticLabel];
@@ -2308,6 +2311,12 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     return button;
 }
 
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat top = CGRectGetMaxY(self.actionBarView.frame) + 8.0;
+    self.tableView.frame = CGRectMake(0.0, top, self.view.bounds.size.width, self.view.bounds.size.height - top);
+}
+
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self reloadExportApps];
@@ -2324,6 +2333,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 }
 
 - (void)reloadExportApps {
+    NSDictionary<NSString *, NSString *> *installedVersions = [[LCSGInstalledAppRegistry shared] installedVersions];
     NSArray<LCSGSourceRepo *> *repos = [LCSGSourceManager shared].repos;
     NSMutableArray<LCSGAppItem *> *allRepoApps = [NSMutableArray array];
     for (LCSGSourceRepo *repo in repos) [allRepoApps addObjectsFromArray:repo.apps ?: @[]];
@@ -2338,6 +2348,9 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     NSMutableArray<LCSGAppItem *> *exportApps = [NSMutableArray array];
     NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
     for (LCSGAppItem *app in baseApps) {
+        BOOL installed = app.installedVersion.length > 0 ||
+            (app.bundleIdentifier.length > 0 && installedVersions[app.bundleIdentifier] != nil);
+        if (!installed) continue;
         NSString *key = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
         if (key.length > 0) {
             if ([seenKeys containsObject:key]) continue;
@@ -2346,6 +2359,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         [exportApps addObject:app];
     }
     for (LCSGAppItem *app in [[LCSGExporter shared] readyAppItemsFromExportedIPAs]) {
+        if (app.installedVersion.length == 0) continue;
         NSString *key = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
         if (key.length > 0 && ![seenKeys containsObject:key]) {
             [seenKeys addObject:key];
@@ -2359,11 +2373,6 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     self.apps = exportApps;
     [self.selectedRows removeAllIndexes];
     self.pendingInstallURLs = [self loadPendingInstallURLs];
-    self.diagnosticLabel.text = [NSString stringWithFormat:@"传入 %lu · 导出 %lu · 源 %lu",
-                                 (unsigned long)self.initialApps.count,
-                                 (unsigned long)self.apps.count,
-                                 (unsigned long)repoAppCount];
-    self.diagnosticLabel.hidden = NO;
     [self updateInstallButtonTitle];
     [self.tableView reloadData];
 
