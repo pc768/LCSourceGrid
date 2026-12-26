@@ -898,13 +898,6 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
             [self addAppsInDirectory:
                 [groupPath stringByAppendingPathComponent:@"LiveContainer/Applications"]];
         }
-        NSMutableArray<NSString *> *groupPaths = [NSMutableArray array];
-        SEL groupSel = NSSelectorFromString(@"lcAppGroupPath");
-        if ([NSUserDefaults respondsToSelector:groupSel]) { id v=((id(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,groupSel); if([v isKindOfClass:NSString.class]&&[(NSString*)v length])[groupPaths addObject:v]; }
-        Class su=NSClassFromString(@"LCSharedUtils"); SEL ps=NSSelectorFromString(@"appGroupPath");
-        if ([su respondsToSelector:ps]) { id v=((id(*)(id,SEL))objc_msgSend)(su,ps); NSString *pp=[v isKindOfClass:NSURL.class]?[(NSURL*)v path]:([v isKindOfClass:NSString.class]?v:nil); if(pp.length&&![groupPaths containsObject:pp])[groupPaths addObject:pp]; }
-        for (NSString *gid in @[@"group.com.kdt.livecontainer.shared",@"group.com.SideStore.SideStore"]) { NSURL *u=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:gid]; if(u.path.length&&![groupPaths containsObject:u.path])[groupPaths addObject:u.path]; }
-        for (NSString *gp in groupPaths) [self addAppsInDirectory:[gp stringByAppendingPathComponent:@"LiveContainer/Applications"]];
         NSArray<NSString *> *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         NSString *appsDirectory = [documents.firstObject stringByAppendingPathComponent:@"Applications"];
         [self addAppsInDirectory:appsDirectory];
