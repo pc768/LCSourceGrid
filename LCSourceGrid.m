@@ -16,6 +16,7 @@
 #import <UIKit/UIKit.h>
 #import <limits.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <zlib.h>
 
@@ -869,6 +870,34 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
 - (void)reload {
     @synchronized(self) {
         [_versions removeAllObjects];
+        // Shared apps live in <AppGroup>/LiveContainer/Applications; scan
+        // them first so private Documents/Applications wins on duplicates.
+        NSMutableArray<NSString *> *groupPaths = [NSMutableArray array];
+        SEL groupSel = NSSelectorFromString(@"lcAppGroupPath");
+        if ([NSUserDefaults respondsToSelector:groupSel]) {
+            id v = ((id (*)(id, SEL))objc_msgSend)(NSUserDefaults.class, groupSel);
+            NSString *p = [v isKindOfClass:NSString.class] ? v : nil;
+            if (p.length) [groupPaths addObject:p];
+        }
+        Class sharedUtils = NSClassFromString(@"LCSharedUtils");
+        SEL pathSel = NSSelectorFromString(@"appGroupPath");
+        if ([sharedUtils respondsToSelector:pathSel]) {
+            id v = ((id (*)(id, SEL))objc_msgSend)(sharedUtils, pathSel);
+            NSString *p = [v isKindOfClass:NSURL.class] ? [(NSURL *)v path]
+                        : ([v isKindOfClass:NSString.class] ? v : nil);
+            if (p.length && ![groupPaths containsObject:p]) [groupPaths addObject:p];
+        }
+        for (NSString *gid in @[@"group.com.kdt.livecontainer.shared",
+                                @"group.com.SideStore.SideStore"]) {
+            NSURL *url = [[NSFileManager defaultManager]
+                containerURLForSecurityApplicationGroupIdentifier:gid];
+            if (url.path.length && ![groupPaths containsObject:url.path])
+                [groupPaths addObject:url.path];
+        }
+        for (NSString *groupPath in groupPaths) {
+            [self addAppsInDirectory:
+                [groupPath stringByAppendingPathComponent:@"LiveContainer/Applications"]];
+        }
         NSArray<NSString *> *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         NSString *appsDirectory = [documents.firstObject stringByAppendingPathComponent:@"Applications"];
         [self addAppsInDirectory:appsDirectory];
