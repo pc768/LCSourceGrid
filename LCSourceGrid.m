@@ -275,6 +275,30 @@ static void LCSGLog(NSString *fmt, ...) {
 @implementation LCSGAppItem
 @end
 
+// Same bundleID across sources: keep only the highest version.
+static NSArray<LCSGAppItem *> *LCSGDedupedApps(NSArray<LCSGAppItem *> *apps) {
+    NSMutableDictionary<NSString *, LCSGAppItem *> *unique = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *order = [NSMutableArray array];
+    for (LCSGAppItem *app in apps) {
+        NSString *key = app.bundleIdentifier.length > 0
+            ? app.bundleIdentifier.lowercaseString
+            : [NSString stringWithFormat:@"%@|%@", app.name.lowercaseString ?: @"", app.downloadURL ?: @""];
+        LCSGAppItem *existing = unique[key];
+        if (!existing) {
+            unique[key] = app;
+            [order addObject:key];
+            continue;
+        }
+        // Descending means app.version > existing.version.
+        if (LCSGCompareVersionStrings(existing.version, app.version) == NSOrderedDescending) {
+            unique[key] = app;
+        }
+    }
+    NSMutableArray<LCSGAppItem *> *result = [NSMutableArray arrayWithCapacity:order.count];
+    for (NSString *key in order) [result addObject:unique[key]];
+    return result;
+}
+
 static NSString *LCSGInstallStatusText(LCSGAppItem *app) {
     switch (app.installStatus) {
         case LCSGInstallStatusUpToDate:
@@ -777,21 +801,13 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
 }
 
 - (NSArray<LCSGAppItem *> *)pendingAppsFromRepos:(NSArray<LCSGSourceRepo *> *)repos {
-    NSMutableDictionary<NSString *, LCSGAppItem *> *unique = [NSMutableDictionary dictionary];
+    NSMutableArray<LCSGAppItem *> *outdated = [NSMutableArray array];
     for (LCSGSourceRepo *repo in repos) {
         for (LCSGAppItem *app in repo.apps) {
-            if (app.installStatus != LCSGInstallStatusOutdated) continue;
-            NSString *key = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
-            LCSGAppItem *existing = unique[key];
-            if (!existing) {
-                unique[key] = app;
-                continue;
-            }
-            NSComparisonResult comparison = LCSGCompareVersionStrings(existing.version, app.version);
-            if (comparison == NSOrderedDescending) unique[key] = app;
+            if (app.installStatus == LCSGInstallStatusOutdated) [outdated addObject:app];
         }
     }
-    return unique.allValues;
+    return LCSGDedupedApps(outdated);
 }
 
 - (NSInteger)pendingCountForRepo:(LCSGSourceRepo *)repo {
@@ -803,9 +819,8 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
 }
 
 - (NSInteger)globalPendingCount {
-    NSInteger count = 0;
-    for (LCSGSourceRepo *repo in [LCSGSourceManager shared].repos) count += [self pendingCountForRepo:repo];
-    return count;
+    // Deduped, matching the update list and title count.
+    return (NSInteger)[self pendingAppsFromRepos:[LCSGSourceManager shared].repos].count;
 }
 
 - (void)forgetSourceURL:(NSString *)sourceURL {
@@ -3785,6 +3800,11 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         }
     }
 
+    // Dedup across sources (same bundleID keeps highest version); local apps untouched.
+    if (![self isShowingLocalApps]) {
+        result = [LCSGDedupedApps(result) mutableCopy];
+    }
+
     // Search Filter
     if (self.searchQuery.length > 0) {
         NSString *q = self.searchQuery.lowercaseString;
@@ -4112,8 +4132,9 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     if (collectionView == _pillCollectionView) {
         LCSGPillCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"PillCell" forIndexPath:indexPath];
         if (indexPath.item == 0) {
-            NSUInteger total = 0;
-            for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) total += r.apps.count;
+            NSMutableArray<LCSGAppItem *> *allApps = [NSMutableArray array];
+            for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) [allApps addObjectsFromArray:r.apps ?: @[]];
+            NSUInteger total = LCSGDedupedApps(allApps).count;
             [cell configureWithTitle:[NSString stringWithFormat:@"全部 (%lu)", (unsigned long)total] selected:(self.selectedPillIndex == 0)];
             cell.onLongPress = nil; // [PATCH] “全部”胶囊不可删除
         } else if (indexPath.item == 1) {
@@ -4178,8 +4199,9 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     if (collectionView == _pillCollectionView) {
         NSString *title = @"";
         if (indexPath.item == 0) {
-            NSUInteger total = 0;
-            for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) total += r.apps.count;
+            NSMutableArray<LCSGAppItem *> *allApps = [NSMutableArray array];
+            for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) [allApps addObjectsFromArray:r.apps ?: @[]];
+            NSUInteger total = LCSGDedupedApps(allApps).count;
             title = [NSString stringWithFormat:@"全部 (%lu)", (unsigned long)total];
         } else if (indexPath.item == 1) {
             NSInteger pending = [[LCSGUpdateTracker shared] globalPendingCount];
