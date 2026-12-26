@@ -1000,6 +1000,12 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
     NSString *base64 = [[NSUserDefaults standardUserDefaults] stringForKey:kLCSGLocalFolderBookmarkKey];
     NSData *bookmarkData = base64 ? [[NSData alloc] initWithBase64EncodedString:base64 options:0] : nil;
     if (bookmarkData.length == 0) {
+        // No bookmark (e.g. after reinstall): fall back to Documents.
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (docs.length) {
+            self.folderURL = [NSURL fileURLWithPath:docs];
+            return YES;
+        }
         self.errorMessage = @"请先选择存放本机 IPA 的文件夹";
         return NO;
     }
@@ -1852,6 +1858,24 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 - (NSArray<NSString *> *)discoverAllSourceURLs {
     [self.diagnosticNotes removeAllObjects];
     NSMutableOrderedSet<NSString *> *urls = [NSMutableOrderedSet orderedSet];
+
+    // 0. Built-in sources: always merged, survive reinstall/data loss.
+    for (NSString *u in @[
+        @"https://raw.githubusercontent.com/vaeann/AltSource/main/apps-all.json",
+        @"https://cnb.cool/laincat/AltStore/-/git/raw/main/apps-acg.json",
+        @"https://cnb.cool/laincat/AltStore/-/git/raw/main/apps-other.json",
+        @"https://raw.githubusercontent.com/thunderfireCN/livecontainer-sources/main/yingyin-yule.json",
+        @"https://raw.githubusercontent.com/thunderfireCN/livecontainer-sources/main/shiyong-gongju.json",
+        @"https://community-apps.sidestore.io/sidecommunity.json",
+        @"https://cnb.cool/laincat/AltStore/-/git/raw/main/apps.json",
+        @"https://raw.githubusercontent.com/bebound/AltGallery/refs/heads/master/all-apps.json",
+        @"https://raw.githubusercontent.com/jiz4oh/IPAs/master/apps.json",
+        @"https://raw.githubusercontent.com/2nkn0w/ipalibrary.me-source/main/ipalibrary_source.json",
+        @"https://raw.githubusercontent.com/imxieyi/Kernarium/main/sideload/source.json",
+    ]) {
+        NSString *norm = LCSGNormalizeURL(u);
+        if (norm) [urls addObject:norm];
+    }
 
     // 1. Standard UserDefaults
     [self scanUserDefaults:[NSUserDefaults standardUserDefaults] label:@"StandardUD" intoSet:urls];
