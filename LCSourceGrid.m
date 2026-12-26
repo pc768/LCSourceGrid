@@ -14,9 +14,9 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <objc/message.h>
 #import <limits.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <zlib.h>
 
@@ -274,30 +274,6 @@ static void LCSGLog(NSString *fmt, ...) {
 
 @implementation LCSGAppItem
 @end
-
-// Same bundleID across sources: keep only the highest version.
-static NSArray<LCSGAppItem *> *LCSGDedupedApps(NSArray<LCSGAppItem *> *apps) {
-    NSMutableDictionary<NSString *, LCSGAppItem *> *unique = [NSMutableDictionary dictionary];
-    NSMutableArray<NSString *> *order = [NSMutableArray array];
-    for (LCSGAppItem *app in apps) {
-        NSString *key = app.bundleIdentifier.length > 0
-            ? app.bundleIdentifier.lowercaseString
-            : [NSString stringWithFormat:@"%@|%@", app.name.lowercaseString ?: @"", app.downloadURL ?: @""];
-        LCSGAppItem *existing = unique[key];
-        if (!existing) {
-            unique[key] = app;
-            [order addObject:key];
-            continue;
-        }
-        // Descending means app.version > existing.version.
-        if (LCSGCompareVersionStrings(existing.version, app.version) == NSOrderedDescending) {
-            unique[key] = app;
-        }
-    }
-    NSMutableArray<LCSGAppItem *> *result = [NSMutableArray arrayWithCapacity:order.count];
-    for (NSString *key in order) [result addObject:unique[key]];
-    return result;
-}
 
 static NSString *LCSGInstallStatusText(LCSGAppItem *app) {
     switch (app.installStatus) {
@@ -801,13 +777,21 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
 }
 
 - (NSArray<LCSGAppItem *> *)pendingAppsFromRepos:(NSArray<LCSGSourceRepo *> *)repos {
-    NSMutableArray<LCSGAppItem *> *outdated = [NSMutableArray array];
+    NSMutableDictionary<NSString *, LCSGAppItem *> *unique = [NSMutableDictionary dictionary];
     for (LCSGSourceRepo *repo in repos) {
         for (LCSGAppItem *app in repo.apps) {
-            if (app.installStatus == LCSGInstallStatusOutdated) [outdated addObject:app];
+            if (app.installStatus != LCSGInstallStatusOutdated) continue;
+            NSString *key = app.bundleIdentifier.length > 0 ? app.bundleIdentifier : app.name;
+            LCSGAppItem *existing = unique[key];
+            if (!existing) {
+                unique[key] = app;
+                continue;
+            }
+            NSComparisonResult comparison = LCSGCompareVersionStrings(existing.version, app.version);
+            if (comparison == NSOrderedDescending) unique[key] = app;
         }
     }
-    return LCSGDedupedApps(outdated);
+    return unique.allValues;
 }
 
 - (NSInteger)pendingCountForRepo:(LCSGSourceRepo *)repo {
@@ -819,8 +803,9 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
 }
 
 - (NSInteger)globalPendingCount {
-    // Deduped, matching the update list and title count.
-    return (NSInteger)[self pendingAppsFromRepos:[LCSGSourceManager shared].repos].count;
+    NSInteger count = 0;
+    for (LCSGSourceRepo *repo in [LCSGSourceManager shared].repos) count += [self pendingCountForRepo:repo];
+    return count;
 }
 
 - (void)forgetSourceURL:(NSString *)sourceURL {
@@ -913,6 +898,13 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
             [self addAppsInDirectory:
                 [groupPath stringByAppendingPathComponent:@"LiveContainer/Applications"]];
         }
+        NSMutableArray<NSString *> *groupPaths = [NSMutableArray array];
+        SEL groupSel = NSSelectorFromString(@"lcAppGroupPath");
+        if ([NSUserDefaults respondsToSelector:groupSel]) { id v=((id(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,groupSel); if([v isKindOfClass:NSString.class]&&[(NSString*)v length])[groupPaths addObject:v]; }
+        Class su=NSClassFromString(@"LCSharedUtils"); SEL ps=NSSelectorFromString(@"appGroupPath");
+        if ([su respondsToSelector:ps]) { id v=((id(*)(id,SEL))objc_msgSend)(su,ps); NSString *pp=[v isKindOfClass:NSURL.class]?[(NSURL*)v path]:([v isKindOfClass:NSString.class]?v:nil); if(pp.length&&![groupPaths containsObject:pp])[groupPaths addObject:pp]; }
+        for (NSString *gid in @[@"group.com.kdt.livecontainer.shared",@"group.com.SideStore.SideStore"]) { NSURL *u=[[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:gid]; if(u.path.length&&![groupPaths containsObject:u.path])[groupPaths addObject:u.path]; }
+        for (NSString *gp in groupPaths) [self addAppsInDirectory:[gp stringByAppendingPathComponent:@"LiveContainer/Applications"]];
         NSArray<NSString *> *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         NSString *appsDirectory = [documents.firstObject stringByAppendingPathComponent:@"Applications"];
         [self addAppsInDirectory:appsDirectory];
@@ -927,7 +919,6 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
     if (error || topLevelItems.count == 0) return;
 
     for (NSString *folderName in topLevelItems) {
-      @autoreleasepool {
         NSString *folderPath = [rootPath stringByAppendingPathComponent:folderName];
         BOOL isDirectory = NO;
         if (![fileManager fileExistsAtPath:folderPath isDirectory:&isDirectory] || !isDirectory) continue;
@@ -950,7 +941,6 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
         if (bundleID.length > 0 && installedVersion.length > 0) {
             _versions[bundleID] = installedVersion;
         }
-      }
     }
 }
 
@@ -1015,12 +1005,6 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
     NSString *base64 = [[NSUserDefaults standardUserDefaults] stringForKey:kLCSGLocalFolderBookmarkKey];
     NSData *bookmarkData = base64 ? [[NSData alloc] initWithBase64EncodedString:base64 options:0] : nil;
     if (bookmarkData.length == 0) {
-        // No bookmark (e.g. after reinstall): fall back to Documents.
-        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        if (docs.length) {
-            self.folderURL = [NSURL fileURLWithPath:docs];
-            return YES;
-        }
         self.errorMessage = @"请先选择存放本机 IPA 的文件夹";
         return NO;
     }
@@ -1105,10 +1089,9 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
                                                                             }];
                 NSURL *fileURL = nil;
                 while ((fileURL = [enumerator nextObject])) {
-                    @autoreleasepool {
                     if (![fileURL.pathExtension.lowercaseString isEqualToString:@"ipa"]) continue;
                     ipaFileCount++;
-                    LCSGAppItem *item = [self appItemForIPAURL:fileURL];
+                    LCSGAppItem *item=nil; @autoreleasepool { item=[self appItemForIPAURL:fileURL]; }
                     if (!item) {
                         parseFailureCount++;
                         continue;
@@ -1118,7 +1101,6 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
                     if ([seen containsObject:key]) continue;
                     [seen addObject:key];
                     [items addObject:item];
-                    }
                 }
             }
 
@@ -1151,7 +1133,7 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
 
 - (nullable LCSGAppItem *)appItemForIPAURL:(NSURL *)ipaURL {
     @try {
-        NSData *ipaData = [NSData dataWithContentsOfURL:ipaURL options:NSDataReadingMappedIfSafe error:nil];
+        NSData *ipaData = [NSData dataWithContentsOfURL:ipaURL];
         if (ipaData.length == 0) return nil;
 
         NSString *appDirectory = LCSGAppDirectoryInZIP(ipaData);
@@ -1734,6 +1716,9 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
 @implementation LCSGSourceManager {
     NSURLSession *_session;
     NSString *_repoCacheDir;
+    dispatch_queue_t _workQueue;
+    NSUInteger _reloadGeneration;
+    BOOL _updatePending;
 }
 
 + (instancetype)shared {
@@ -1758,6 +1743,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         NSArray *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
         _repoCacheDir = [caches.firstObject stringByAppendingPathComponent:@"LCSourceGridRepos"];
         [[NSFileManager defaultManager] createDirectoryAtPath:_repoCacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+        _workQueue = dispatch_queue_create("com.lcsourcegrid.sources", DISPATCH_QUEUE_CONCURRENT);
     }
     return self;
 }
@@ -1874,60 +1860,31 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     [self.diagnosticNotes removeAllObjects];
     NSMutableOrderedSet<NSString *> *urls = [NSMutableOrderedSet orderedSet];
 
-    // 0. Built-in sources: always merged, survive reinstall/data loss.
-    for (NSString *u in @[
+    // 0. Built-in sources (vaeann first, then the rest in order)
+    NSArray<NSString *> *builtinSources = @[
         @"https://raw.githubusercontent.com/vaeann/AltSource/main/apps-all.json",
         @"https://cnb.cool/laincat/AltStore/-/git/raw/main/apps-acg.json",
         @"https://cnb.cool/laincat/AltStore/-/git/raw/main/apps-other.json",
         @"https://raw.githubusercontent.com/thunderfireCN/livecontainer-sources/main/yingyin-yule.json",
         @"https://raw.githubusercontent.com/thunderfireCN/livecontainer-sources/main/shiyong-gongju.json",
+        @"https://repository.apptesters.org",
         @"https://community-apps.sidestore.io/sidecommunity.json",
         @"https://cnb.cool/laincat/AltStore/-/git/raw/main/apps.json",
         @"https://raw.githubusercontent.com/bebound/AltGallery/refs/heads/master/all-apps.json",
         @"https://raw.githubusercontent.com/jiz4oh/IPAs/master/apps.json",
         @"https://raw.githubusercontent.com/2nkn0w/ipalibrary.me-source/main/ipalibrary_source.json",
         @"https://raw.githubusercontent.com/imxieyi/Kernarium/main/sideload/source.json",
-    ]) {
-        NSString *norm = LCSGNormalizeURL(u);
+    ];
+    for (NSString *builtin in builtinSources) {
+        NSString *norm = LCSGNormalizeURL(builtin);
         if (norm) [urls addObject:norm];
     }
 
-    // 1. Standard UserDefaults
-    [self scanUserDefaults:[NSUserDefaults standardUserDefaults] label:@"StandardUD" intoSet:urls];
+    // Do not scan standard defaults, the LiveContainer AppGroup, Documents, or
+    // Application Support. Those local scans can pull in sources/apps already
+    // present on this device; discovery is intentionally built-in + custom only.
 
-    // 2. LiveContainer AppGroup UserDefaults (via LCSharedUtils if available)
-    Class sharedUtils = NSClassFromString(@"LCSharedUtils");
-    if (sharedUtils) {
-        SEL udSel = NSSelectorFromString(@"appGroupUserDefault");
-        if ([sharedUtils respondsToSelector:udSel]) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-            id groupUD = [sharedUtils performSelector:udSel];
-#pragma clang diagnostic pop
-            if ([groupUD isKindOfClass:[NSUserDefaults class]]) {
-                [self scanUserDefaults:(NSUserDefaults *)groupUD label:@"AppGroupUD" intoSet:urls];
-            }
-        }
-        SEL pathSel = NSSelectorFromString(@"appGroupPath");
-        if ([sharedUtils respondsToSelector:pathSel]) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-            id gp = [sharedUtils performSelector:pathSel];
-#pragma clang diagnostic pop
-            if ([gp isKindOfClass:[NSString class]]) {
-                [self scanDirectory:(NSString *)gp label:@"AppGroup" intoSet:urls];
-                [self scanDirectory:[(NSString *)gp stringByAppendingPathComponent:@"LiveContainer"] label:@"AppGroup/LC" intoSet:urls];
-            }
-        }
-    }
-
-    // 3. Sandbox Documents & Application Support
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *appSup = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
-    [self scanDirectory:docs label:@"Documents" intoSet:urls];
-    [self scanDirectory:appSup label:@"AppSupport" intoSet:urls];
-
-    // 4. User custom added URLs inside LCSourceGrid
+    // 1. User custom added URLs inside LCSourceGrid
     NSArray *custom = [[NSUserDefaults standardUserDefaults] arrayForKey:kLCSGCustomSourcesKey];
     for (id item in custom) {
         NSString *norm = LCSGNormalizeURL(LCSGString(item));
@@ -2084,63 +2041,89 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     return YES;
 }
 
+- (void)scheduleCoalescedUpdate:(void (^)(void))onUpdate generation:(NSUInteger)generation {
+    if (!onUpdate) return;
+    @synchronized (self) {
+        if (_updatePending) return;
+        _updatePending = YES;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        @synchronized (self) { _updatePending = NO; }
+        if (generation == _reloadGeneration) onUpdate();
+    });
+}
+
 - (void)reloadAllSourcesForceNetwork:(BOOL)forceNetwork onUpdate:(void (^)(void))onUpdate {
-    [[LCSGInstalledAppRegistry shared] reload];
-    NSArray<NSString *> *urls = [self discoverAllSourceURLs];
-    [self.repos removeAllObjects];
+    NSUInteger generation = ++_reloadGeneration;
+    // Discovery scan + cache JSON parsing run off the main thread so opening
+    // the sources tab never blocks scrolling/UI.
+    dispatch_async(_workQueue, ^{
+        [[LCSGInstalledAppRegistry shared] reload];
+        NSArray<NSString *> *urls = [self discoverAllSourceURLs];
+        NSMutableArray<LCSGSourceRepo *> *newRepos = [NSMutableArray arrayWithCapacity:urls.count];
 
-    for (NSString *urlStr in urls) {
-        LCSGSourceRepo *repo = [[LCSGSourceRepo alloc] init];
-        repo.url = urlStr;
-        repo.name = [NSURL URLWithString:urlStr].host ?: urlStr;
-        repo.apps = @[];
-        repo.isLoading = YES;
-        [self.repos addObject:repo];
+        for (NSString *urlStr in urls) {
+            LCSGSourceRepo *repo = [[LCSGSourceRepo alloc] init];
+            repo.url = urlStr;
+            repo.name = [NSURL URLWithString:urlStr].host ?: urlStr;
+            repo.apps = @[];
+            repo.isLoading = YES;
+            [newRepos addObject:repo];
 
-        NSString *cachePath = [_repoCacheDir stringByAppendingPathComponent:[LCSGHashString(urlStr) stringByAppendingPathExtension:@"json"]];
-        if (!forceNetwork && [[NSFileManager defaultManager] fileExistsAtPath:cachePath]) {
-            NSData *cachedData = [NSData dataWithContentsOfFile:cachePath];
-            if ([self parseJSONData:cachedData intoRepo:repo]) {
-                repo.isLoading = NO;
-                [[LCSGUpdateTracker shared] applyDiffsToRepo:repo];
-                [self applyInstalledStatusToRepo:repo];
-            }
-        }
-    }
-
-    if (onUpdate) {
-        dispatch_async(dispatch_get_main_queue(), onUpdate);
-    }
-
-    for (LCSGSourceRepo *repo in [self.repos copy]) {
-        if (!forceNetwork && !repo.isLoading && repo.apps.count > 0) continue;
-        NSURL *url = [NSURL URLWithString:repo.url];
-        if (!url) {
-            repo.isLoading = NO;
-            repo.errorMessage = @"无效链接";
-            continue;
-        }
-        NSString *cachePath = [_repoCacheDir stringByAppendingPathComponent:[LCSGHashString(repo.url) stringByAppendingPathExtension:@"json"]];
-        NSURLSessionDataTask *task = [_session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            BOOL ok = NO;
-            if (data.length > 0 && !error) {
-                ok = [self parseJSONData:data intoRepo:repo];
-                if (ok) {
-                    [data writeToFile:cachePath atomically:YES];
+            NSString *cachePath = [_repoCacheDir stringByAppendingPathComponent:[LCSGHashString(urlStr) stringByAppendingPathExtension:@"json"]];
+            if (!forceNetwork && [[NSFileManager defaultManager] fileExistsAtPath:cachePath]) {
+                NSData *cachedData = [NSData dataWithContentsOfFile:cachePath];
+                if ([self parseJSONData:cachedData intoRepo:repo]) {
+                    repo.isLoading = NO;
                     [[LCSGUpdateTracker shared] applyDiffsToRepo:repo];
                     [self applyInstalledStatusToRepo:repo];
                 }
             }
-            if (!ok) {
-                repo.errorMessage = error ? error.localizedDescription : @"JSON 解析失败";
+        }
+
+        if (generation != _reloadGeneration) return;
+        // Cache-first display: publish repos on main, then fetch in background.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != _reloadGeneration) return;
+            self.repos = newRepos;
+            if (onUpdate) onUpdate();
+        });
+
+        // Fetch with limited concurrency (4 at a time) in batches so 12+
+        // sources do not flood the network / main thread at once.
+        dispatch_semaphore_t gate = dispatch_semaphore_create(4);
+        for (LCSGSourceRepo *repo in newRepos) {
+            if (!forceNetwork && !repo.isLoading && repo.apps.count > 0) continue;
+            NSURL *url = [NSURL URLWithString:repo.url];
+            if (!url) {
+                repo.isLoading = NO;
+                repo.errorMessage = @"无效链接";
+                continue;
             }
-            repo.isLoading = NO;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (onUpdate) onUpdate();
+            NSString *cachePath = [_repoCacheDir stringByAppendingPathComponent:[LCSGHashString(repo.url) stringByAppendingPathExtension:@"json"]];
+            dispatch_async(_workQueue, ^{
+                dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER);
+                NSURLSessionDataTask *task = [_session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                    BOOL ok = NO;
+                    if (data.length > 0 && !error) {
+                        ok = [self parseJSONData:data intoRepo:repo];
+                        if (ok) {
+                            [data writeToFile:cachePath atomically:YES];
+                            [[LCSGUpdateTracker shared] applyDiffsToRepo:repo];
+                            [self applyInstalledStatusToRepo:repo];
+                        }
+                    }
+                    if (!ok) {
+                        repo.errorMessage = error ? error.localizedDescription : @"JSON 解析失败";
+                    }
+                    repo.isLoading = NO;
+                    dispatch_semaphore_signal(gate);
+                    [self scheduleCoalescedUpdate:onUpdate generation:generation];
+                }];
+                [task resume];
             });
-        }];
-        [task resume];
-    }
+        }
+    });
 }
 
 - (void)installAppWithDownloadURL:(NSString *)downloadURL fromVC:(UIViewController *)vc {
@@ -3800,11 +3783,6 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
         }
     }
 
-    // Dedup across sources (same bundleID keeps highest version); local apps untouched.
-    if (![self isShowingLocalApps]) {
-        result = [LCSGDedupedApps(result) mutableCopy];
-    }
-
     // Search Filter
     if (self.searchQuery.length > 0) {
         NSString *q = self.searchQuery.lowercaseString;
@@ -4132,9 +4110,8 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     if (collectionView == _pillCollectionView) {
         LCSGPillCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"PillCell" forIndexPath:indexPath];
         if (indexPath.item == 0) {
-            NSMutableArray<LCSGAppItem *> *allApps = [NSMutableArray array];
-            for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) [allApps addObjectsFromArray:r.apps ?: @[]];
-            NSUInteger total = LCSGDedupedApps(allApps).count;
+            NSUInteger total = 0;
+            for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) total += r.apps.count;
             [cell configureWithTitle:[NSString stringWithFormat:@"全部 (%lu)", (unsigned long)total] selected:(self.selectedPillIndex == 0)];
             cell.onLongPress = nil; // [PATCH] “全部”胶囊不可删除
         } else if (indexPath.item == 1) {
@@ -4199,9 +4176,8 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     if (collectionView == _pillCollectionView) {
         NSString *title = @"";
         if (indexPath.item == 0) {
-            NSMutableArray<LCSGAppItem *> *allApps = [NSMutableArray array];
-            for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) [allApps addObjectsFromArray:r.apps ?: @[]];
-            NSUInteger total = LCSGDedupedApps(allApps).count;
+            NSUInteger total = 0;
+            for (LCSGSourceRepo *r in [LCSGSourceManager shared].repos) total += r.apps.count;
             title = [NSString stringWithFormat:@"全部 (%lu)", (unsigned long)total];
         } else if (indexPath.item == 1) {
             NSInteger pending = [[LCSGUpdateTracker shared] globalPendingCount];
@@ -4237,7 +4213,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     if (collectionView == _pillCollectionView) {
         self.selectedPillIndex = indexPath.item;
         [self rebuildDisplayedApps];
-        if (indexPath.item == 2 && [LCSGLocalIPAManager shared].apps.count == 0) {
+        if (indexPath.item == 2) {
             [self rescanLocalApps];
         }
         [collectionView scrollToItemAtIndexPath:indexPath atScrollPosition:UICollectionViewScrollPositionCenteredHorizontally animated:YES];
