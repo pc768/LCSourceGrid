@@ -912,6 +912,7 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
     if (error || topLevelItems.count == 0) return;
 
     for (NSString *folderName in topLevelItems) {
+      @autoreleasepool {
         NSString *folderPath = [rootPath stringByAppendingPathComponent:folderName];
         BOOL isDirectory = NO;
         if (![fileManager fileExistsAtPath:folderPath isDirectory:&isDirectory] || !isDirectory) continue;
@@ -934,6 +935,7 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
         if (bundleID.length > 0 && installedVersion.length > 0) {
             _versions[bundleID] = installedVersion;
         }
+      }
     }
 }
 
@@ -1082,6 +1084,7 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
                                                                             }];
                 NSURL *fileURL = nil;
                 while ((fileURL = [enumerator nextObject])) {
+                    @autoreleasepool {
                     if (![fileURL.pathExtension.lowercaseString isEqualToString:@"ipa"]) continue;
                     ipaFileCount++;
                     LCSGAppItem *item = [self appItemForIPAURL:fileURL];
@@ -1094,6 +1097,7 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
                     if ([seen containsObject:key]) continue;
                     [seen addObject:key];
                     [items addObject:item];
+                    }
                 }
             }
 
@@ -1126,7 +1130,7 @@ static BOOL LCSGSnapshotEqual(NSDictionary *a, NSDictionary *b) {
 
 - (nullable LCSGAppItem *)appItemForIPAURL:(NSURL *)ipaURL {
     @try {
-        NSData *ipaData = [NSData dataWithContentsOfURL:ipaURL];
+        NSData *ipaData = [NSData dataWithContentsOfURL:ipaURL options:NSDataReadingMappedIfSafe error:nil];
         if (ipaData.length == 0) return nil;
 
         NSString *appDirectory = LCSGAppDirectoryInZIP(ipaData);
@@ -4187,7 +4191,7 @@ static NSString *LCSGSanitizeFileName(NSString *name) {
     if (collectionView == _pillCollectionView) {
         self.selectedPillIndex = indexPath.item;
         [self rebuildDisplayedApps];
-        if (indexPath.item == 2) {
+        if (indexPath.item == 2 && [LCSGLocalIPAManager shared].apps.count == 0) {
             [self rescanLocalApps];
         }
         [collectionView scrollToItemAtIndexPath:indexPath atScrollPosition:UICollectionViewScrollPositionCenteredHorizontally animated:YES];
